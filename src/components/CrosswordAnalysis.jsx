@@ -34,9 +34,13 @@ const CrosswordAnalysis = ({ initialCsv = null, initialGlobalCsv = null }) => {
     'Mo': 'Monday', 'Tu': 'Tuesday', 'We': 'Wednesday',
     'Th': 'Thursday', 'Fr': 'Friday', 'Sa': 'Saturday', 'Su': 'Sunday'
   };
-  const dayColors = {
-    'Mo': '#8884d8', 'Tu': '#82ca9d', 'We': '#ffc658',
-    'Th': '#ff7c7c', 'Fr': '#8dd1e1', 'Sa': '#d084d0', 'Su': '#a4de6c'
+  const dayColors = darkMode
+    ? { Mo: '#338ced', Tu: '#e76624', We: '#00a888', Th: '#d28e05', Fr: '#e24d8b', Sa: '#0aac23', Su: '#9887ef' }
+    : { Mo: '#257de0', Tu: '#f47230', We: '#00b894', Th: '#f2a600', Fr: '#ee7fac', Sa: '#008a17', Su: '#6a4ce2' };
+  const ROLLING_WINDOW = 10;
+  const rollingAvg = (times) => {
+    const w = times.slice(-ROLLING_WINDOW);
+    return w.reduce((a, b) => a + b, 0) / w.length;
   };
   const monthNames = ['January','February','March','April','May','June','July','August','September','October','November','December'];
   const DIFFICULTY_ORDER = ['Very Easy', 'Easy', 'Average', 'Hard', 'Very Hard'];
@@ -65,9 +69,10 @@ const CrosswordAnalysis = ({ initialCsv = null, initialGlobalCsv = null }) => {
     border: 'border-gray-700',
     subtleBg: 'bg-gray-800',
     inactiveBtn: 'bg-gray-800 text-gray-200 hover:bg-gray-700',
+    activeDayBtn: 'bg-gray-100 text-gray-900',
     tableBorder: 'border-gray-700',
-    greenCell: 'bg-emerald-950 border border-emerald-800',
-    redCell: 'bg-orange-950 border border-orange-800',
+    greenCell: 'bg-emerald-900/60 border border-emerald-600',
+    redCell: 'bg-orange-900/60 border border-orange-600',
     neutralCell: 'bg-gray-900 border border-gray-700',
     emptyCell: 'bg-gray-950',
     inputBg: 'bg-gray-800 border-gray-600 text-gray-100'
@@ -79,9 +84,10 @@ const CrosswordAnalysis = ({ initialCsv = null, initialGlobalCsv = null }) => {
     border: 'border-gray-200',
     subtleBg: 'bg-gray-100',
     inactiveBtn: 'bg-white text-gray-700 hover:bg-gray-100',
+    activeDayBtn: 'bg-gray-800 text-white',
     tableBorder: 'border-gray-200',
-    greenCell: 'bg-emerald-50 border border-emerald-200',
-    redCell: 'bg-orange-50 border border-orange-200',
+    greenCell: 'bg-emerald-100 border border-emerald-400',
+    redCell: 'bg-orange-100 border border-orange-400',
     neutralCell: 'bg-white border border-gray-200',
     emptyCell: 'bg-gray-50',
     inputBg: 'bg-white border-gray-300 text-gray-800'
@@ -168,7 +174,7 @@ const CrosswordAnalysis = ({ initialCsv = null, initialGlobalCsv = null }) => {
 
   const TimeDot = ({ cx, cy, payload, r = 2 }) => {
     const pointDay = (payload?.day || '').trim();
-    const color = selectedDay === 'All' ? (dayColors[pointDay] || '#8884d8') : dayColors[selectedDay];
+    const color = selectedDay === 'All' ? (dayColors[pointDay] || dayColors.Mo) : dayColors[selectedDay];
     return <circle cx={cx} cy={cy} r={r} fill={color} stroke={color} />;
   };
 
@@ -463,32 +469,32 @@ const CrosswordAnalysis = ({ initialCsv = null, initialGlobalCsv = null }) => {
 
     if (filterDay === 'All') {
       const allPoints = [];
-      const dayRunningAvgs = {};
-      daysOfWeek.forEach(d => { dayRunningAvgs[d] = { sum: 0, count: 0 }; });
+      const dayTimes = {};
+      daysOfWeek.forEach(d => { dayTimes[d] = []; });
       filtered.forEach((entry, idx) => {
         const day = (entry['Day of Week'] || entry['day of week'] || entry.dayOfWeek || '').trim();
         const time = parseFloat(entry['Adjusted Time'] || entry['adjusted time'] || entry.adjustedTime);
         const date = entry['Puzzle Date'] || entry['puzzle date'] || entry.puzzleDate;
         const parsedDate = parseCsvDate(date);
-        if (dayRunningAvgs[day]) {
-          dayRunningAvgs[day].sum += time;
-          dayRunningAvgs[day].count += 1;
+        if (dayTimes[day]) {
+          dayTimes[day].push(time);
           const point = { date, dateObj: parsedDate ? parsedDate.getTime() : null, day, time, index: idx + 1, constructor: entry.Constructor || entry.constructor || 'Unknown' };
-          daysOfWeek.forEach(d => { if (dayRunningAvgs[d].count > 0) point[`runningAvg_${d}`] = dayRunningAvgs[d].sum / dayRunningAvgs[d].count; });
+          daysOfWeek.forEach(d => { if (dayTimes[d].length > 0) point[`runningAvg_${d}`] = rollingAvg(dayTimes[d]); });
           allPoints.push(point);
         }
       });
       setChartData(allPoints);
     } else {
+      const times = [];
       const chartPoints = filtered.map((entry, idx) => {
         const day = (entry['Day of Week'] || entry['day of week'] || entry.dayOfWeek || '').trim();
-        const adjustedTime = entry['Adjusted Time'] || entry['adjusted time'] || entry.adjustedTime;
+        const time = parseFloat(entry['Adjusted Time'] || entry['adjusted time'] || entry.adjustedTime);
         const date = entry['Puzzle Date'] || entry['puzzle date'] || entry.puzzleDate;
         const parsedDate = parseCsvDate(date);
-        const dayData = dayAverages[day]?.values.find(v => v.date === date);
+        times.push(time);
         return {
           date, dateObj: parsedDate ? parsedDate.getTime() : null, day,
-          time: parseFloat(adjustedTime), runningAvg: dayData ? dayData.runningAvg : null,
+          time, runningAvg: rollingAvg(times),
           index: idx + 1, constructor: entry.Constructor || entry.constructor || 'Unknown'
         };
       });
@@ -556,6 +562,10 @@ const CrosswordAnalysis = ({ initialCsv = null, initialGlobalCsv = null }) => {
 
     return { perDateInfo, perComboBest, comboCounts, monthlyDifficultyCounts };
   };
+
+  const DaySwatch = ({ day }) => (
+    <span className="inline-block w-2.5 h-2.5 rounded-full flex-shrink-0" style={{ backgroundColor: dayColors[day] }} />
+  );
 
   const DarkModeToggle = () => (
     <button onClick={() => setDarkMode(d => !d)}
@@ -702,6 +712,58 @@ const CrosswordAnalysis = ({ initialCsv = null, initialGlobalCsv = null }) => {
     ? chartDataWithDifficulty
     : chartDataWithDifficulty.filter(pt => pt.difficulty === selectedDifficulty);
 
+  const xTicks = (() => {
+    const stamps = displayChartData.map(p => p.dateObj).filter(Boolean);
+    if (!stamps.length) return undefined;
+    const min = new Date(Math.min(...stamps)), max = new Date(Math.max(...stamps));
+    const spanMonths = (max.getFullYear() - min.getFullYear()) * 12 + max.getMonth() - min.getMonth();
+    const step = spanMonths <= 8 ? 1 : spanMonths <= 24 ? 3 : 6;
+    const ticks = [];
+    for (let d = new Date(min.getFullYear(), min.getMonth() + 1, 1); d <= max; d.setMonth(d.getMonth() + 1)) {
+      if (d.getMonth() % step === 0) ticks.push(d.getTime());
+    }
+    return ticks;
+  })();
+  const formatMonthTick = (ts) => {
+    const d = new Date(ts);
+    return `${monthNames[d.getMonth()].slice(0, 3)} ${d.getFullYear()}`;
+  };
+  const yTicks = (() => {
+    const maxTime = Math.max(60, ...displayChartData.map(p => p.time || 0));
+    const step = maxTime <= 30 * 60 ? 5 * 60 : maxTime <= 60 * 60 ? 10 * 60 : maxTime <= 120 * 60 ? 15 * 60 : 30 * 60;
+    const ticks = [];
+    for (let v = 0; v <= Math.ceil(maxTime / step) * step; v += step) ticks.push(v);
+    return ticks;
+  })();
+
+  const summary = (() => {
+    const last = data?.raw?.[data.raw.length - 1];
+    const lastDate = last && parseCsvDate(last['Puzzle Date']);
+    if (!lastDate) return null;
+    const lastEntry = calMap[toDateKey(lastDate)];
+    const monthKey = `${lastDate.getFullYear()}-${pad2(lastDate.getMonth() + 1)}`;
+    const month = monthlyStatsRaw[monthKey];
+
+    const solvedOnly = (c) => c !== 'none';
+    let current = 0;
+    for (let i = fullSequence.length - 1; i >= 0; i--) {
+      const item = fullSequence[i];
+      const next = fullSequence[i + 1];
+      if (!solvedOnly(item.category)) break;
+      if (next && dateUTC(next.dateObj) - dateUTC(item.dateObj) !== 24 * 3600 * 1000) break;
+      current++;
+    }
+    const longest = longestStreak(fullSequence, solvedOnly).length;
+
+    const year = lastDate.getFullYear();
+    const medals = { gold: 0, silver: 0, bronze: 0 };
+    Object.values(calMap).forEach(e => {
+      if (e.medal && e.date.startsWith(`${year}-`)) medals[e.medal] += 1;
+    });
+
+    return { lastDate, lastEntry, month, current, longest, year, medals };
+  })();
+
   const getFilteredDayStats = (day) => {
     if (!data?.raw) return null;
     const entries = data.raw.filter(entry => (entry['Day of Week'] || entry['day of week'] || entry.dayOfWeek || '').trim() === day);
@@ -753,10 +815,58 @@ const CrosswordAnalysis = ({ initialCsv = null, initialGlobalCsv = null }) => {
             )}
           </div>
         </div>
-        <p className={`text-xs sm:text-base mb-1 sm:mb-2 ${t.textSecondary}`}>Individual solve times and running averages by day of week (Daily puzzles only)</p>
+        <p className={`text-xs sm:text-base mb-1 sm:mb-2 ${t.textSecondary}`}>Individual solve times and {ROLLING_WINDOW}-solve rolling averages by day of week (Daily puzzles only)</p>
         <p className={`text-[11px] sm:text-sm mb-4 sm:mb-6 ${t.textSecondary}`}>
           Total puzzles: {data?.raw.length || 0} | Date range: {data?.raw[0]?.['Puzzle Date']} to {data?.raw[data.raw.length - 1]?.['Puzzle Date']}
         </p>
+
+        {summary && (
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-2 sm:gap-4 mb-4 sm:mb-6">
+            {(() => {
+              const { lastDate, lastEntry, month, current, longest, year, medals } = summary;
+              const pct = lastEntry?.pctDiff;
+              const net = month ? month.green - month.red : 0;
+              const tiles = [
+                {
+                  label: 'Latest solve',
+                  value: lastEntry?.solved ? formatTime(lastEntry.time) : '-',
+                  sub: (
+                    <>
+                      {lastDate.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' })}
+                      {pct != null && (
+                        <span className={`block font-medium ${pct <= 0 ? (darkMode ? 'text-emerald-400' : 'text-emerald-700') : (darkMode ? 'text-orange-400' : 'text-orange-700')}`}>
+                          {pct <= 0 ? '▼' : '▲'} {Math.abs(pct * 100).toFixed(0)}% {pct <= 0 ? 'faster' : 'slower'} than last {lastEntry.windowSize} {dayNames[lastEntry.dow]}s
+                        </span>
+                      )}
+                    </>
+                  ),
+                },
+                {
+                  label: `${monthNames[lastDate.getMonth()]} so far`,
+                  value: `${net > 0 ? '+' : ''}${net}`,
+                  sub: <>green minus red days<span className="block">{month?.green || 0} green · {month?.red || 0} red</span></>,
+                },
+                {
+                  label: 'Solve streak',
+                  value: `${current} day${current === 1 ? '' : 's'}`,
+                  sub: <>consecutive days solved<span className="block">Longest ever: {longest} days</span></>,
+                },
+                {
+                  label: `Medals in ${year}`,
+                  value: medals.gold + medals.silver + medals.bronze,
+                  sub: <>top-3 weekday times so far<span className="block">🥇 {medals.gold} · 🥈 {medals.silver} · 🥉 {medals.bronze}</span></>,
+                },
+              ];
+              return tiles.map(tile => (
+                <div key={tile.label} className={`p-3 sm:p-4 rounded-lg shadow-lg ${t.card}`}>
+                  <div className={`text-[11px] sm:text-xs font-medium uppercase tracking-wide ${t.textSecondary}`}>{tile.label}</div>
+                  <div className={`text-2xl sm:text-3xl font-bold mt-1 tabular-nums ${t.textPrimary}`}>{tile.value}</div>
+                  <div className={`text-[11px] sm:text-xs mt-1 ${t.textSecondary}`}>{tile.sub}</div>
+                </div>
+              ));
+            })()}
+          </div>
+        )}
 
         {/* Global Stats upload card */}
         {!readOnly && <div className={`p-3 sm:p-4 rounded-lg shadow-lg mb-4 sm:mb-6 ${t.card}`}>
@@ -789,15 +899,15 @@ const CrosswordAnalysis = ({ initialCsv = null, initialGlobalCsv = null }) => {
 
         <div className="mb-4 sm:mb-6 flex flex-wrap gap-1.5 sm:gap-2">
           <button onClick={() => handleDayFilter('All')}
-            className={`px-2.5 sm:px-4 py-1.5 sm:py-2 rounded-lg text-xs sm:text-base font-medium transition-colors ${selectedDay === 'All' ? 'bg-blue-600 text-white' : t.inactiveBtn}`}>
+            className={`px-2.5 sm:px-4 py-1.5 sm:py-2 rounded-lg text-xs sm:text-base font-medium transition-colors ${selectedDay === 'All' ? t.activeDayBtn : t.inactiveBtn}`}>
             All Days
           </button>
           {daysOfWeek.map(day => {
             const dayCount = data?.averages[day]?.count || 0;
             return (
               <button key={day} onClick={() => handleDayFilter(day)}
-                className={`px-2.5 sm:px-4 py-1.5 sm:py-2 rounded-lg text-xs sm:text-base font-medium transition-colors ${selectedDay === day ? 'text-white' : t.inactiveBtn}`}
-                style={selectedDay === day ? { backgroundColor: dayColors[day] } : {}}>
+                className={`inline-flex items-center gap-1.5 px-2.5 sm:px-4 py-1.5 sm:py-2 rounded-lg text-xs sm:text-base font-medium transition-colors ${selectedDay === day ? t.activeDayBtn : t.inactiveBtn}`}>
+                <DaySwatch day={day} />
                 {dayNames[day]} ({dayCount})
               </button>
             );
@@ -833,21 +943,22 @@ const CrosswordAnalysis = ({ initialCsv = null, initialGlobalCsv = null }) => {
                 {selectedDifficulty !== 'All' ? ` (${selectedDifficulty} only)` : ''}
               </div>
               {hasGlobalStats && selectedDifficulty !== 'All' && (
-                <p className={`text-[10px] sm:text-xs mb-2 italic ${t.textSecondary}`}>Running average lines reflect all your solves; the difficulty filter only changes which points are shown.</p>
+                <p className={`text-[10px] sm:text-xs mb-2 italic ${t.textSecondary}`}>Average lines reflect all your solves; the difficulty filter only changes which points are shown.</p>
               )}
               <ResponsiveContainer width="100%" height={350}>
-                <LineChart data={displayChartData} margin={{ top: 20, right: 15, left: 40, bottom: 50 }}>
-                  <CartesianGrid strokeDasharray="3 3" stroke={darkMode ? '#374151' : '#e5e7eb'} />
+                <LineChart data={displayChartData} margin={{ top: 10, right: 15, left: 0, bottom: 0 }}>
+                  <CartesianGrid vertical={false} stroke={darkMode ? '#1f2937' : '#f3f4f6'} />
                   <XAxis
                     dataKey="dateObj" type="number" domain={['dataMin', 'dataMax']} scale="time"
-                    tickFormatter={(timestamp) => new Date(timestamp).toISOString().split('T')[0]}
-                    angle={-45} textAnchor="end" height={70}
-                    tick={{ fontSize: 9, fill: darkMode ? '#9ca3af' : '#374151' }}
+                    ticks={xTicks} tickFormatter={formatMonthTick} minTickGap={12}
+                    tick={{ fontSize: 11, fill: darkMode ? '#9ca3af' : '#4b5563' }}
+                    stroke={darkMode ? '#374151' : '#d1d5db'} tickLine={false}
                   />
                   <YAxis
+                    domain={[0, yTicks[yTicks.length - 1]]} ticks={yTicks}
                     tickFormatter={formatTime}
-                    tick={{ fontSize: 10, fill: darkMode ? '#9ca3af' : '#374151' }}
-                    width={38}
+                    tick={{ fontSize: 11, fill: darkMode ? '#9ca3af' : '#4b5563' }}
+                    axisLine={false} tickLine={false} width={48}
                   />
                   <Tooltip
                     formatter={(value, name) => [formatTime(value), name]}
@@ -867,7 +978,7 @@ const CrosswordAnalysis = ({ initialCsv = null, initialGlobalCsv = null }) => {
                       <Line key={day} type="monotone" dataKey={`runningAvg_${day}`} stroke={dayColors[day]} strokeWidth={2} name={dayNames[day]} dot={false} isAnimationActive={false} />
                     ))
                   ) : (
-                    <Line type="monotone" dataKey="runningAvg" stroke={dayColors[selectedDay]} strokeWidth={3} name={`${dayNames[selectedDay]} Avg`} dot={false} isAnimationActive={false} />
+                    <Line type="monotone" dataKey="runningAvg" stroke={dayColors[selectedDay]} strokeWidth={2} name={`${dayNames[selectedDay]} (last ${ROLLING_WINDOW} avg)`} dot={false} isAnimationActive={false} />
                   )}
                 </LineChart>
               </ResponsiveContainer>
@@ -899,7 +1010,7 @@ const CrosswordAnalysis = ({ initialCsv = null, initialGlobalCsv = null }) => {
                       </circle>
                     </svg>
                   </div>
-                  <div className="text-xs sm:text-sm font-semibold mt-2" style={{ color: dayColors[day] }}>{dayNames[day]}</div>
+                  <div className={`flex items-center gap-1.5 text-xs sm:text-sm font-semibold mt-2 ${t.textPrimary}`}><DaySwatch day={day} />{dayNames[day]}</div>
                   <div className={`text-[10px] sm:text-xs mt-1 text-center ${t.textSecondary}`}>
                     <div><strong>Count:</strong> {count}</div>
                     <div>Max: {formatTime(max)}</div>
@@ -1060,7 +1171,7 @@ const CrosswordAnalysis = ({ initialCsv = null, initialGlobalCsv = null }) => {
                 <tr className={`border-b ${t.tableBorder} ${t.textSecondary}`}>
                   <th className="py-2 pr-2 sm:pr-4">#</th>
                   {weekOrderSunFirst.map(day => (
-                    <th key={day} className="py-2 px-1 sm:px-2 text-center whitespace-nowrap" style={{ color: dayColors[day] }}>{dayNames[day]}</th>
+                    <th key={day} className="py-2 px-1 sm:px-2 text-center whitespace-nowrap"><span className="inline-flex items-center gap-1.5"><DaySwatch day={day} />{dayNames[day]}</span></th>
                   ))}
                 </tr>
               </thead>
