@@ -5,7 +5,9 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "dev:share": "vite --mode share",
     "build": "vite build",
+    "build:share": "vite build --mode share",
     "preview": "vite preview",
     "test": "vitest",
     "test:ui": "vitest --ui",

@@ -2,8 +2,8 @@
 """Fetch xwstats puzzle statistics from the authenticated JSON API.
 
 Set XWSTATS_API_KEY in the environment before running. The key is sent as
-``Authorization: Token <key>``. Historical API records that omit global
-numbers are completed from the corresponding public puzzle page.
+``Authorization: Token <key>``. When the API fails or omits global numbers,
+they are filled in from the corresponding public puzzle page.
 """
 
 import argparse
@@ -21,11 +21,11 @@ from bs4 import BeautifulSoup
 API_URL = "https://xwstats.com/api/puzzle/{date}"
 PUZZLE_PAGE_URL = "https://xwstats.com/puzzles/{date}"
 
-# Please put a real contact email here. Identifying yourself and your
-# purpose is basic scraping etiquette and lets the site owner reach you
-# if there's ever an issue.
-USER_AGENT = (
-    "xwstats-personal-stats-fetch/1.0 (personal use, contact: brianlindawson@gmail.com)"
+# Set XWSTATS_CONTACT to an email so the site owner can reach you if there's
+# ever an issue; it's kept out of the code so it isn't published with the repo.
+_CONTACT = os.environ.get("XWSTATS_CONTACT", "").strip()
+USER_AGENT = "xwstats-personal-stats-fetch/1.0 (personal use{})".format(
+    f", contact: {_CONTACT}" if _CONTACT else ""
 )
 
 FIELDNAMES = [
@@ -283,28 +283,27 @@ def fetch_one(session: requests.Session, d: date, timeout: float = 15.0) -> Pars
                 if not isinstance(payload, dict):
                     raise ValueError("expected a JSON object")
                 row.update(normalize_row(parse_api_response(payload)))
-
-                # Some API responses include median time but omit comparison
-                # percentages. Fill every missing global field from the public
-                # page, not just responses where median time is absent.
-                if not has_complete_global_stats(row):
-                    page_resp = session.get(
-                        PUZZLE_PAGE_URL.format(date=date_str), timeout=timeout
-                    )
-                    if page_resp.status_code == 200:
-                        fallback = parse_page(page_resp.text)
-                        for field, value in fallback.items():
-                            if row.get(field) is None:
-                                row[field] = value
             except (requests.exceptions.JSONDecodeError, ValueError) as e:
-                row["http_status"] = f"error: invalid API response: {e}"
                 print(f"  [{date_str}] invalid API response: {e}")
         elif resp.status_code == 401:
-            print(f"  [{date_str}] HTTP 401: check the API key and account linkage")
-        elif resp.status_code == 404:
-            print(f"  [{date_str}] HTTP 404: no puzzle exists for this date")
+            print(f"  [{date_str}] API HTTP 401: check the API key; using public page")
         else:
-            print(f"  [{date_str}] HTTP {resp.status_code}")
+            print(f"  [{date_str}] API HTTP {resp.status_code}; using public page")
+
+        # The API can 404 or omit comparison percentages for puzzles that exist,
+        # so fill every missing global field from the public puzzle page.
+        if not has_complete_global_stats(row):
+            page_resp = session.get(
+                PUZZLE_PAGE_URL.format(date=date_str), timeout=timeout
+            )
+            row["http_status"] = f"api {resp.status_code}, page {page_resp.status_code}"
+            if page_resp.status_code == 200:
+                fallback = parse_page(page_resp.text)
+                for field, value in fallback.items():
+                    if row.get(field) is None:
+                        row[field] = value
+            else:
+                print(f"  [{date_str}] public page HTTP {page_resp.status_code}")
     except requests.RequestException as e:
         row["http_status"] = f"error: {e}"
         print(f"  [{date_str}] request failed: {e}")

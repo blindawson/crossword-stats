@@ -1,13 +1,33 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer } from 'recharts';
 import Papa from 'papaparse';
 
-const CrosswordAnalysis = () => {
+const GLOBAL_STATS_KEY = 'xwstats_global_stats_cache_v1';
+
+const storage = {
+  get: (key) => { try { return localStorage.getItem(key); } catch { return null; } },
+  set: (key, value) => { try { localStorage.setItem(key, value); } catch { /* storage unavailable */ } },
+  remove: (key) => { try { localStorage.removeItem(key); } catch { /* storage unavailable */ } },
+};
+
+// With initialCsv the dashboard is read-only: data is embedded, so upload controls are hidden.
+const CrosswordAnalysis = ({ initialCsv = null, initialGlobalCsv = null }) => {
+  const readOnly = initialCsv != null;
   const [data, setData] = useState(null);
   const [chartData, setChartData] = useState([]);
-  const [selectedDay, setSelectedDay] = useState('All');
-  const [loading, setLoading] = useState(false);
+  const [selectedDay, setSelectedDay] = useState(readOnly ? 'Mo' : 'All');
+  const [loading, setLoading] = useState(readOnly);
   const [error, setError] = useState(null);
+  const [calYear, setCalYear] = useState(new Date().getFullYear());
+  const [calMonth, setCalMonth] = useState(new Date().getMonth());
+  const [darkMode, setDarkMode] = useState(false);
+  const [streakCutoff, setStreakCutoff] = useState('2025-09-01');
+  const [pasteText, setPasteText] = useState('');
+  const [globalStats, setGlobalStats] = useState({});
+  const [globalPasteText, setGlobalPasteText] = useState('');
+  const [globalStatusMsg, setGlobalStatusMsg] = useState('');
+  const [selectedDifficulty, setSelectedDifficulty] = useState('All');
+  const [medalMode, setMedalMode] = useState('weekday'); // 'weekday' | 'difficulty'
 
   const daysOfWeek = ['Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa', 'Su'];
   const dayNames = {
@@ -18,19 +38,142 @@ const CrosswordAnalysis = () => {
     'Mo': '#8884d8', 'Tu': '#82ca9d', 'We': '#ffc658',
     'Th': '#ff7c7c', 'Fr': '#8dd1e1', 'Sa': '#d084d0', 'Su': '#a4de6c'
   };
+  const monthNames = ['January','February','March','April','May','June','July','August','September','October','November','December'];
+  const DIFFICULTY_ORDER = ['Very Easy', 'Easy', 'Average', 'Hard', 'Very Hard'];
+  const DIFFICULTY_SCORE = {};
+  DIFFICULTY_ORDER.forEach((d, i) => { DIFFICULTY_SCORE[d] = i + 1; });
+
+  useEffect(() => {
+    if (initialGlobalCsv) {
+      Papa.parse(initialGlobalCsv, {
+        header: true, dynamicTyping: false, skipEmptyLines: true,
+        transformHeader: (h) => h.trim(),
+        complete: (results) => mergeGlobalStatsRows(results.data, { persist: false }),
+      });
+    } else if (!readOnly) {
+      const cached = storage.get(GLOBAL_STATS_KEY);
+      if (cached) { try { setGlobalStats(JSON.parse(cached)); } catch { /* corrupt cache */ } }
+    }
+    if (initialCsv) parseCSV(initialCsv);
+  }, []);
+
+  const t = darkMode ? {
+    page: 'bg-gray-950',
+    card: 'bg-gray-900 text-gray-100',
+    textPrimary: 'text-gray-100',
+    textSecondary: 'text-gray-400',
+    border: 'border-gray-700',
+    subtleBg: 'bg-gray-800',
+    inactiveBtn: 'bg-gray-800 text-gray-200 hover:bg-gray-700',
+    tableBorder: 'border-gray-700',
+    greenCell: 'bg-emerald-950 border border-emerald-800',
+    redCell: 'bg-orange-950 border border-orange-800',
+    neutralCell: 'bg-gray-900 border border-gray-700',
+    emptyCell: 'bg-gray-950',
+    inputBg: 'bg-gray-800 border-gray-600 text-gray-100'
+  } : {
+    page: 'bg-gray-50',
+    card: 'bg-white text-gray-800',
+    textPrimary: 'text-gray-800',
+    textSecondary: 'text-gray-600',
+    border: 'border-gray-200',
+    subtleBg: 'bg-gray-100',
+    inactiveBtn: 'bg-white text-gray-700 hover:bg-gray-100',
+    tableBorder: 'border-gray-200',
+    greenCell: 'bg-emerald-50 border border-emerald-200',
+    redCell: 'bg-orange-50 border border-orange-200',
+    neutralCell: 'bg-white border border-gray-200',
+    emptyCell: 'bg-gray-50',
+    inputBg: 'bg-white border-gray-300 text-gray-800'
+  };
+
+  const parseBool = (v) => {
+    if (v === true) return true;
+    if (typeof v !== 'string') return false;
+    const s = v.trim().toLowerCase();
+    return s === 'true' || s === 'yes' || s === '1';
+  };
+
+  const parseCsvDate = (dateStr) => {
+    if (!dateStr) return null;
+    const trimmed = dateStr.toString().trim();
+    const parts = trimmed.split(/[\/\-]/);
+    if (parts.length === 3) {
+      let [a, b, c] = parts.map(p => parseInt(p, 10));
+      if (!isNaN(a) && !isNaN(b) && !isNaN(c)) {
+        if (c > 31) return new Date(c, a - 1, b);
+        else if (a > 31) return new Date(a, b - 1, c);
+      }
+    }
+    const fallback = new Date(trimmed);
+    return isNaN(fallback.getTime()) ? null : fallback;
+  };
+
+  const parseTimeToSeconds = (str) => {
+    if (!str) return null;
+    const parts = str.toString().trim().split(':').map(Number);
+    if (parts.some(isNaN)) return null;
+    if (parts.length === 3) {
+      // xwstats sometimes exports an already-MM:SS median with a spurious trailing
+      // ":00" rather than a true H:MM:SS value (a daily median is never an hour+).
+      // Treat the first two parts as minutes:seconds and drop the extra component.
+      return parts[0] * 60 + parts[1];
+    }
+    if (parts.length === 2) return parts[0] * 60 + parts[1];
+    return null;
+  };
+
+  const isDailyPuzzle = (row) => {
+    const raw = row['Puzzle Type'] ?? row['puzzle type'] ?? row.puzzleType;
+    // Older xwstats exports have no Puzzle Type column and contain only daily puzzles.
+    if (raw === undefined) return true;
+    return raw.toString().trim().toLowerCase() === 'daily';
+  };
+
+  const detectCheat = (row) => {
+    const checksRaw = row['Checks'] ?? row['checks'];
+    const revealsRaw = row['Reveals'] ?? row['reveals'];
+    if (checksRaw !== undefined || revealsRaw !== undefined) {
+      const checks = parseFloat(checksRaw);
+      const reveals = parseFloat(revealsRaw);
+      return (!isNaN(checks) && checks > 0) || (!isNaN(reveals) && reveals > 0);
+    }
+    return Object.keys(row).some(key => {
+      const lk = key.toLowerCase();
+      if (lk.includes('cheat') || lk.includes('reveal') || lk.includes('check')) return parseBool(row[key]);
+      return false;
+    });
+  };
+
+  const pad2 = (n) => String(n).padStart(2, '0');
+  const toDateKey = (dateObj) => `${dateObj.getFullYear()}-${pad2(dateObj.getMonth() + 1)}-${pad2(dateObj.getDate())}`;
+  const dateUTC = (dateObj) => Date.UTC(dateObj.getFullYear(), dateObj.getMonth(), dateObj.getDate());
+
+  const sortDifficulties = (arr) => {
+    const known = DIFFICULTY_ORDER.filter(d => arr.includes(d));
+    const unknown = arr.filter(d => !DIFFICULTY_ORDER.includes(d)).sort();
+    return [...known, ...unknown];
+  };
+
+  const avgDifficultyFromCounts = (counts) => {
+    const entries = Object.entries(counts || {});
+    if (entries.length === 0) return null;
+    let totalCount = 0, weightedSum = 0;
+    entries.forEach(([diff, cnt]) => {
+      const score = DIFFICULTY_SCORE[diff];
+      if (score) { totalCount += cnt; weightedSum += score * cnt; }
+    });
+    return totalCount > 0 ? weightedSum / totalCount : null;
+  };
 
   const TimeDot = ({ cx, cy, payload, r = 2 }) => {
     const pointDay = (payload?.day || '').trim();
-    const color = selectedDay === 'All'
-      ? (dayColors[pointDay] || '#8884d8')
-      : dayColors[selectedDay];
+    const color = selectedDay === 'All' ? (dayColors[pointDay] || '#8884d8') : dayColors[selectedDay];
     return <circle cx={cx} cy={cy} r={r} fill={color} stroke={color} />;
   };
 
   const addPolynomialFit = (points, degree = 2) => {
-    if (!points || points.length < 3 || degree !== 2) {
-      return points.map(p => ({ ...p, bestFitPoly: null }));
-    }
+    if (!points || points.length < 3 || degree !== 2) return points.map(p => ({ ...p, bestFitPoly: null }));
     const xs = points.map(p => Number(p.index));
     const ys = points.map(p => Number(p.time));
     const n = xs.length;
@@ -41,15 +184,13 @@ const CrosswordAnalysis = () => {
       S1 += x; S2 += x2; S3 += x3; S4 += x4;
       T0 += y; T1 += x * y; T2 += x2 * y;
     }
-    const A = [[S0,S1,S2],[S1,S2,S3],[S2,S3,S4]];
+    const A = [[S0, S1, S2],[S1, S2, S3],[S2, S3, S4]];
     const bvec = [T0, T1, T2];
     const aug = A.map((row, i) => [...row, bvec[i]]);
     const m = 3;
     for (let col = 0; col < m; col++) {
       let pivot = col;
-      for (let r = col + 1; r < m; r++) {
-        if (Math.abs(aug[r][col]) > Math.abs(aug[pivot][col])) pivot = r;
-      }
+      for (let r = col + 1; r < m; r++) { if (Math.abs(aug[r][col]) > Math.abs(aug[pivot][col])) pivot = r; }
       if (Math.abs(aug[pivot][col]) < 1e-12) {
         const meanY = T0 / n;
         return points.map(p => ({ ...p, bestFitPoly: meanY }));
@@ -69,10 +210,7 @@ const CrosswordAnalysis = () => {
       sol[r] = s;
     }
     const [a, b, c] = sol;
-    return points.map(p => ({
-      ...p,
-      bestFitPoly: a + b * Number(p.index) + c * Math.pow(Number(p.index), 2),
-    }));
+    return points.map(p => ({ ...p, bestFitPoly: a + b * Number(p.index) + c * Math.pow(Number(p.index), 2) }));
   };
 
   const handleFileUpload = (event) => {
@@ -81,7 +219,7 @@ const CrosswordAnalysis = () => {
     setLoading(true);
     setError(null);
     const reader = new FileReader();
-    reader.onload = (e) => { parseCSV(e.target.result); };
+    reader.onload = (e) => parseCSV(e.target.result);
     reader.onerror = () => { setError('Error reading file'); setLoading(false); };
     reader.readAsText(file);
   };
@@ -92,384 +230,1013 @@ const CrosswordAnalysis = () => {
       dynamicTyping: false,
       skipEmptyLines: true,
       transformHeader: (header) => header.trim(),
-      complete: (results) => { processData(results.data); },
+      complete: (results) => {
+        if (results.errors.length > 0) console.error('Parse errors:', results.errors);
+        processData(results.data);
+      },
       error: (error) => { setError('Error parsing CSV: ' + error.message); setLoading(false); }
     });
   };
 
+  const mergeGlobalStatsRows = (rows, { persist = true } = {}) => {
+    const newMap = {};
+    rows.forEach(r => {
+      const dateStr = r.date || r.Date;
+      if (!dateStr) return;
+      const d = parseCsvDate(dateStr);
+      if (!d) return;
+      const key = toDateKey(d);
+      newMap[key] = {
+        difficulty: (r.difficulty || '').trim() || null,
+        medianSeconds: parseTimeToSeconds(r.median_solve_time),
+        medianSolveTimeStr: r.median_solve_time || null,
+        medianSolverComparison: r.median_solver_comparison || null,
+      };
+    });
+    setGlobalStats(prev => {
+      const merged = { ...prev, ...newMap };
+      if (persist) storage.set(GLOBAL_STATS_KEY, JSON.stringify(merged));
+      setGlobalStatusMsg(`Loaded ${Object.keys(newMap).length} new/updated day(s). Total cached: ${Object.keys(merged).length}.`);
+      return merged;
+    });
+  };
+
+  const handleGlobalFileUpload = (event) => {
+    const file = event.target.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = (e) => {
+      Papa.parse(e.target.result, {
+        header: true, dynamicTyping: false, skipEmptyLines: true,
+        transformHeader: (h) => h.trim(),
+        complete: (results) => mergeGlobalStatsRows(results.data),
+        error: (err) => setGlobalStatusMsg('Error parsing file: ' + err.message)
+      });
+    };
+    reader.readAsText(file);
+  };
+
+  const handleGlobalPasteLoad = () => {
+    if (!globalPasteText.trim()) return;
+    Papa.parse(globalPasteText, {
+      header: true, dynamicTyping: false, skipEmptyLines: true,
+      transformHeader: (h) => h.trim(),
+      complete: (results) => { mergeGlobalStatsRows(results.data); setGlobalPasteText(''); },
+      error: (err) => setGlobalStatusMsg('Error parsing pasted data: ' + err.message)
+    });
+  };
+
+  const clearGlobalStatsCache = () => {
+    setGlobalStats({});
+    setGlobalStatusMsg('Cache cleared.');
+    storage.remove(GLOBAL_STATS_KEY);
+  };
+
+  const buildCalendarInfo = (dailyRowsAll) => {
+    const rows = [...dailyRowsAll].sort((a, b) => parseCsvDate(a['Puzzle Date']) - parseCsvDate(b['Puzzle Date']));
+    const history = {};
+    const calendarMap = {};
+    const monthlyStatsMap = {};
+    const sequence = [];
+    let minDateObj = null, maxDateObj = null;
+
+    rows.forEach(row => {
+      const dateStr = row['Puzzle Date'] || row['puzzle date'] || row.puzzleDate;
+      if (!dateStr) return;
+      const dateObj = parseCsvDate(dateStr);
+      if (!dateObj) return;
+      const key = toDateKey(dateObj);
+
+      if (!minDateObj || dateObj < minDateObj) minDateObj = dateObj;
+      if (!maxDateObj || dateObj > maxDateObj) maxDateObj = dateObj;
+
+      const dow = (row['Day of Week'] || row['day of week'] || row.dayOfWeek || '').trim();
+      const solved = parseBool(row.Solved || row.solved);
+      const excluded = parseBool(row.Excluded || row.excluded);
+      const cheated = detectCheat(row);
+      const adjustedTime = row['Adjusted Time'] || row['adjusted time'] || row.adjustedTime;
+      const time = parseFloat(adjustedTime);
+      const hasValidTime = !isNaN(time);
+
+      const monthKey = `${dateObj.getFullYear()}-${pad2(dateObj.getMonth() + 1)}`;
+      if (!monthlyStatsMap[monthKey]) {
+        monthlyStatsMap[monthKey] = {
+          year: dateObj.getFullYear(), month: dateObj.getMonth(),
+          label: `${monthNames[dateObj.getMonth()]} ${dateObj.getFullYear()}`,
+          green: 0, red: 0, medals: 0, notCompleted: 0
+        };
+      }
+      if (!solved || excluded) monthlyStatsMap[monthKey].notCompleted += 1;
+
+      if (!solved || excluded || !hasValidTime) {
+        calendarMap[key] = { date: key, dow, solved: false, cheated, time: null, colorCategory: null, medal: null };
+        sequence.push({ date: key, dateObj, category: 'none' });
+        return;
+      }
+
+      const priorTimes = history[dow] || [];
+      const window_ = priorTimes.slice(-10);
+      let colorCategory = null, avg = null, pctDiff = null;
+      if (window_.length > 0) {
+        avg = window_.reduce((a, b) => a + b, 0) / window_.length;
+        pctDiff = (time - avg) / avg;
+        if (pctDiff <= -0.20) colorCategory = 'green';
+        else if (pctDiff >= 0.20) colorCategory = 'red';
+      }
+
+      const countFaster = priorTimes.filter(x => x < time).length;
+      const rank = countFaster + 1;
+      let medal = null;
+      if (rank === 1) medal = 'gold'; else if (rank === 2) medal = 'silver'; else if (rank === 3) medal = 'bronze';
+
+      calendarMap[key] = { date: key, dow, solved: true, cheated, time, colorCategory, medal, avg, pctDiff, rank, windowSize: window_.length };
+      sequence.push({ date: key, dateObj, category: colorCategory || 'white' });
+
+      if (colorCategory === 'green') monthlyStatsMap[monthKey].green += 1;
+      if (colorCategory === 'red') monthlyStatsMap[monthKey].red += 1;
+      if (medal) monthlyStatsMap[monthKey].medals += 1;
+
+      history[dow] = [...priorTimes, time];
+    });
+
+    if (minDateObj && maxDateObj) {
+      let cursor = new Date(minDateObj.getFullYear(), minDateObj.getMonth(), 1);
+      const endCursor = new Date(maxDateObj.getFullYear(), maxDateObj.getMonth(), 1);
+      while (cursor <= endCursor) {
+        const y = cursor.getFullYear(), m = cursor.getMonth();
+        const monthKey = `${y}-${pad2(m + 1)}`;
+        if (!monthlyStatsMap[monthKey]) {
+          monthlyStatsMap[monthKey] = { year: y, month: m, label: `${monthNames[m]} ${y}`, green: 0, red: 0, medals: 0, notCompleted: 0 };
+        }
+        const daysInMonth = new Date(y, m + 1, 0).getDate();
+        for (let d = 1; d <= daysInMonth; d++) {
+          const dObj = new Date(y, m, d);
+          if (dObj < minDateObj || dObj > maxDateObj) continue;
+          const key = toDateKey(dObj);
+          if (!calendarMap[key]) monthlyStatsMap[monthKey].notCompleted += 1;
+        }
+        cursor.setMonth(cursor.getMonth() + 1);
+      }
+    }
+
+    return { map: calendarMap, monthlyStats: monthlyStatsMap, sequence };
+  };
+
+  const longestStreak = (sequence, matchFn) => {
+    const oneDayMs = 24 * 3600 * 1000;
+    let best = { length: 0, start: null, end: null };
+    let curLen = 0, curStart = null, prevDateObj = null;
+    sequence.forEach(item => {
+      const isMatch = matchFn(item.category);
+      if (isMatch) {
+        if (curLen > 0 && prevDateObj && (dateUTC(item.dateObj) - dateUTC(prevDateObj) === oneDayMs)) curLen++;
+        else { curLen = 1; curStart = item.date; }
+        if (curLen > best.length) best = { length: curLen, start: curStart, end: item.date };
+      } else { curLen = 0; curStart = null; }
+      prevDateObj = item.dateObj;
+    });
+    return best;
+  };
+
+  const computeAllStreaks = (sequence) => ({
+    green: longestStreak(sequence, c => c === 'green'),
+    red: longestStreak(sequence, c => c === 'red'),
+    white: longestStreak(sequence, c => c === 'white'),
+    noGreen: longestStreak(sequence, c => c !== 'green'),
+    noRed: longestStreak(sequence, c => c !== 'red'),
+    noWhite: longestStreak(sequence, c => c !== 'white'),
+  });
+
   const processData = (rawData) => {
-    const validData = rawData.filter(row => {
-      const solved = row.Solved === 'True' || row.Solved === 'TRUE' || row.Solved === true || row.Solved === 'true';
-      const excluded = row.Excluded === 'True' || row.Excluded === 'TRUE' || row.Excluded === true || row.Excluded === 'true';
-      const adjustedTime = row['Adjusted Time'];
+    const dailyRowsAll = rawData.filter(isDailyPuzzle);
+    const validData = dailyRowsAll.filter(row => {
+      const solved = parseBool(row.Solved || row.solved);
+      const excluded = parseBool(row.Excluded || row.excluded);
+      const adjustedTime = row['Adjusted Time'] || row['adjusted time'] || row.adjustedTime;
       const hasTime = adjustedTime && !isNaN(parseFloat(adjustedTime));
-      const hasDay = row['Day of Week'] && row['Day of Week'].trim();
+      const dayOfWeek = row['Day of Week'] || row['day of week'] || row.dayOfWeek;
+      const hasDay = dayOfWeek && dayOfWeek.trim();
       return solved && hasTime && hasDay && !excluded;
     });
 
     if (validData.length === 0) {
-      setError('No valid data found in CSV.');
+      setError('No valid "Daily" puzzle data found in CSV. Check console for details.');
       setLoading(false);
       return;
     }
 
-    validData.sort((a, b) => new Date(a['Puzzle Date']) - new Date(b['Puzzle Date']));
+    validData.sort((a, b) => parseCsvDate(a['Puzzle Date']) - parseCsvDate(b['Puzzle Date']));
 
     const dayAverages = {};
-    daysOfWeek.forEach(day => {
-      dayAverages[day] = { sum: 0, count: 0, values: [], allTimes: [] };
-    });
+    daysOfWeek.forEach(day => { dayAverages[day] = { sum: 0, count: 0, values: [], allTimes: [] }; });
 
     validData.forEach((entry, idx) => {
-      const day = (entry['Day of Week'] || '').trim();
-      const time = parseFloat(entry['Adjusted Time']);
+      const day = (entry['Day of Week'] || entry['day of week'] || entry.dayOfWeek || '').trim();
+      const adjustedTime = entry['Adjusted Time'] || entry['adjusted time'] || entry.adjustedTime;
+      const time = parseFloat(adjustedTime);
       if (dayAverages[day] && !isNaN(time)) {
         dayAverages[day].sum += time;
         dayAverages[day].count += 1;
         const runningAvg = dayAverages[day].sum / dayAverages[day].count;
         dayAverages[day].values.push({
-          date: entry['Puzzle Date'],
-          time,
-          runningAvg,
-          globalIndex: idx,
-          constructor: entry.Constructor || 'Unknown'
+          date: entry['Puzzle Date'] || entry['puzzle date'] || entry.puzzleDate,
+          time, runningAvg, globalIndex: idx,
+          constructor: entry.Constructor || entry.constructor || 'Unknown'
         });
         dayAverages[day].allTimes.push(time);
       }
     });
 
-    setData({ raw: validData, averages: dayAverages });
-    prepareChartData(validData, dayAverages, 'All');
+    const calendarInfo = buildCalendarInfo(dailyRowsAll);
+
+    setData({ raw: validData, averages: dayAverages, calendar: calendarInfo });
+    prepareChartData(validData, dayAverages, readOnly ? 'Mo' : 'All');
+
+    const lastDate = parseCsvDate(validData[validData.length - 1]['Puzzle Date']);
+    if (lastDate) { setCalYear(lastDate.getFullYear()); setCalMonth(lastDate.getMonth()); }
+
     setLoading(false);
   };
 
   const prepareChartData = (rawData, dayAverages, filterDay) => {
-    const filtered = filterDay === 'All'
-      ? rawData
-      : rawData.filter(d => d['Day of Week'] === filterDay);
+    const filtered = filterDay === 'All' ? rawData : rawData.filter(d => (d['Day of Week'] || d['day of week'] || d.dayOfWeek) === filterDay);
 
     if (filterDay === 'All') {
+      const allPoints = [];
       const dayRunningAvgs = {};
       daysOfWeek.forEach(d => { dayRunningAvgs[d] = { sum: 0, count: 0 }; });
-      const allPoints = filtered.map((entry, idx) => {
-        const day = (entry['Day of Week'] || '').trim();
-        const time = parseFloat(entry['Adjusted Time']);
-        const date = entry['Puzzle Date'];
+      filtered.forEach((entry, idx) => {
+        const day = (entry['Day of Week'] || entry['day of week'] || entry.dayOfWeek || '').trim();
+        const time = parseFloat(entry['Adjusted Time'] || entry['adjusted time'] || entry.adjustedTime);
+        const date = entry['Puzzle Date'] || entry['puzzle date'] || entry.puzzleDate;
+        const parsedDate = parseCsvDate(date);
         if (dayRunningAvgs[day]) {
           dayRunningAvgs[day].sum += time;
           dayRunningAvgs[day].count += 1;
+          const point = { date, dateObj: parsedDate ? parsedDate.getTime() : null, day, time, index: idx + 1, constructor: entry.Constructor || entry.constructor || 'Unknown' };
+          daysOfWeek.forEach(d => { if (dayRunningAvgs[d].count > 0) point[`runningAvg_${d}`] = dayRunningAvgs[d].sum / dayRunningAvgs[d].count; });
+          allPoints.push(point);
         }
-        const point = { date, dateObj: new Date(date).getTime(), day, time, index: idx + 1, constructor: entry.Constructor || 'Unknown' };
-        daysOfWeek.forEach(d => {
-          if (dayRunningAvgs[d].count > 0) {
-            point[`runningAvg_${d}`] = dayRunningAvgs[d].sum / dayRunningAvgs[d].count;
-          }
-        });
-        return point;
       });
       setChartData(allPoints);
     } else {
       const chartPoints = filtered.map((entry, idx) => {
-        const day = (entry['Day of Week'] || '').trim();
-        const date = entry['Puzzle Date'];
-        const dayDataEntry = dayAverages[day]?.values.find(v => v.date === date);
+        const day = (entry['Day of Week'] || entry['day of week'] || entry.dayOfWeek || '').trim();
+        const adjustedTime = entry['Adjusted Time'] || entry['adjusted time'] || entry.adjustedTime;
+        const date = entry['Puzzle Date'] || entry['puzzle date'] || entry.puzzleDate;
+        const parsedDate = parseCsvDate(date);
+        const dayData = dayAverages[day]?.values.find(v => v.date === date);
         return {
-          date,
-          dateObj: new Date(date).getTime(),
-          day,
-          time: parseFloat(entry['Adjusted Time']),
-          runningAvg: dayDataEntry ? dayDataEntry.runningAvg : null,
-          index: idx + 1,
-          constructor: entry.Constructor || 'Unknown'
+          date, dateObj: parsedDate ? parsedDate.getTime() : null, day,
+          time: parseFloat(adjustedTime), runningAvg: dayData ? dayData.runningAvg : null,
+          index: idx + 1, constructor: entry.Constructor || entry.constructor || 'Unknown'
         };
       });
       setChartData(addPolynomialFit(chartPoints, 2));
     }
   };
 
-  const handleDayFilter = (day) => {
-    setSelectedDay(day);
-    if (data) prepareChartData(data.raw, data.averages, day);
-  };
+  const handleDayFilter = (day) => { setSelectedDay(day); if (data) prepareChartData(data.raw, data.averages, day); };
 
   const formatTime = (seconds) => {
     if (!seconds) return '0:00';
     const hours = Math.floor(seconds / 3600);
     const mins = Math.floor((seconds % 3600) / 60);
     const secs = Math.round(seconds % 60);
-    return hours > 0
-      ? `${hours}:${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`
-      : `${mins}:${secs.toString().padStart(2, '0')}`;
+    return hours > 0 ? `${hours}:${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}` : `${mins}:${secs.toString().padStart(2, '0')}`;
   };
+
+  const medalEmoji = (medal) => medal === 'gold' ? '🥇' : medal === 'silver' ? '🥈' : medal === 'bronze' ? '🥉' : null;
+
+  const goToPrevMonth = () => { if (calMonth === 0) { setCalMonth(11); setCalYear(y => y - 1); } else setCalMonth(m => m - 1); };
+  const goToNextMonth = () => { if (calMonth === 11) { setCalMonth(0); setCalYear(y => y + 1); } else setCalMonth(m => m + 1); };
+
+  // Difficulty-conditioned rank/medal (per weekday+difficulty combo), personal bests, and occurrence counts
+  const computeGlobalDifficultyInsights = () => {
+    const perDateInfo = {};
+    const perComboBest = {};
+    const comboCounts = {};
+    const monthlyDifficultyCounts = {};
+    const history = {};
+    const hasGlobal = Object.keys(globalStats).length > 0;
+    if (!data?.raw || !hasGlobal) return { perDateInfo, perComboBest, comboCounts, monthlyDifficultyCounts };
+
+    data.raw.forEach(entry => {
+      const dateStr = entry['Puzzle Date'] || entry['puzzle date'] || entry.puzzleDate;
+      const d = parseCsvDate(dateStr);
+      if (!d) return;
+      const dKey = toDateKey(d);
+      const g = globalStats[dKey];
+      if (!g || !g.difficulty) return;
+      const dow = (entry['Day of Week'] || entry['day of week'] || entry.dayOfWeek || '').trim();
+      const time = parseFloat(entry['Adjusted Time'] || entry['adjusted time'] || entry.adjustedTime);
+      if (isNaN(time)) return;
+      const comboKey = `${dow}|${g.difficulty}`;
+
+      const monthKey = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}`;
+      if (!monthlyDifficultyCounts[monthKey]) monthlyDifficultyCounts[monthKey] = {};
+      monthlyDifficultyCounts[monthKey][g.difficulty] = (monthlyDifficultyCounts[monthKey][g.difficulty] || 0) + 1;
+
+      comboCounts[comboKey] = (comboCounts[comboKey] || 0) + 1;
+
+      const priorTimes = history[comboKey] || [];
+      const countFaster = priorTimes.filter(x => x < time).length;
+      const rank = countFaster + 1;
+      let medal = null;
+      if (rank === 1) medal = 'gold'; else if (rank === 2) medal = 'silver'; else if (rank === 3) medal = 'bronze';
+
+      perDateInfo[dKey] = { difficulty: g.difficulty, dow, rank, medal };
+
+      if (!perComboBest[comboKey] || time < perComboBest[comboKey].seconds) {
+        perComboBest[comboKey] = { seconds: time, date: dKey };
+      }
+
+      history[comboKey] = [...priorTimes, time];
+    });
+
+    return { perDateInfo, perComboBest, comboCounts, monthlyDifficultyCounts };
+  };
+
+  const DarkModeToggle = () => (
+    <button onClick={() => setDarkMode(d => !d)}
+      className={`px-2.5 py-1.5 rounded-lg text-xs sm:text-sm font-medium border ${darkMode ? 'border-gray-600 bg-gray-800 text-gray-100 hover:bg-gray-700' : 'border-gray-300 bg-white text-gray-700 hover:bg-gray-100'}`}>
+      {darkMode ? '☀️ Light' : '🌙 Dark'}
+    </button>
+  );
 
   if (!data && !loading && !error) {
     return (
-      <div className="flex items-center justify-center min-h-screen bg-gray-50">
-        <div className="bg-white p-8 rounded-lg shadow-lg max-w-md w-full">
-          <h2 className="text-2xl font-bold mb-4 text-gray-800">Crossword Stats</h2>
-          <p className="text-gray-600 mb-6">Upload your xwstats.csv file to visualize your crossword solve times.</p>
-          <label className="block">
+      <div className={`flex items-center justify-center min-h-screen p-3 ${t.page}`}>
+        <div className={`p-6 sm:p-8 rounded-lg shadow-lg max-w-md w-full ${t.card}`}>
+          <div className="flex justify-end mb-4"><DarkModeToggle /></div>
+          <h2 className={`text-xl sm:text-2xl font-bold mb-4 ${t.textPrimary}`}>Upload Crossword Data</h2>
+          <p className={`text-sm mb-4 ${t.textSecondary}`}>
+            Please upload your xwstats.csv file to visualize your crossword solve times. Only rows where "Puzzle Type" is "Daily" will be used.
+          </p>
+          <label className="block mb-5">
             <span className="sr-only">Choose CSV file</span>
             <input type="file" accept=".csv" onChange={handleFileUpload}
-              className="block w-full text-sm text-gray-500 file:mr-4 file:py-2 file:px-4 file:rounded-full file:border-0 file:text-sm file:font-semibold file:bg-blue-50 file:text-blue-700 hover:file:bg-blue-100 cursor-pointer" />
+              className="block w-full text-xs sm:text-sm file:mr-4 file:py-2 file:px-4 file:rounded-full file:border-0 file:text-xs sm:file:text-sm file:font-semibold file:bg-blue-50 file:text-blue-700 hover:file:bg-blue-100 cursor-pointer" />
           </label>
+          <div className={`text-xs mb-2 ${t.textSecondary}`}>
+            File picker not working (common on mobile)? Copy your CSV file's contents and paste them below instead:
+          </div>
+          <textarea value={pasteText} onChange={(e) => setPasteText(e.target.value)} placeholder="Paste CSV contents here..." rows={6}
+            className={`w-full text-xs p-2 rounded border mb-2 ${t.inputBg}`} />
+          <button onClick={() => { if (pasteText.trim()) { setLoading(true); setError(null); parseCSV(pasteText); } }}
+            disabled={!pasteText.trim()}
+            className="w-full px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 text-sm disabled:opacity-40 disabled:cursor-not-allowed">
+            Load Pasted Data
+          </button>
         </div>
       </div>
     );
   }
 
   if (loading) {
-    return (
-      <div className="flex items-center justify-center min-h-screen bg-gray-50">
-        <div className="text-xl font-semibold text-gray-700">Loading crossword data...</div>
-      </div>
-    );
+    return <div className={`flex items-center justify-center min-h-screen ${t.page}`}><div className={`text-lg sm:text-xl font-semibold ${t.textPrimary}`}>Loading crossword data...</div></div>;
   }
 
   if (error) {
     return (
-      <div className="flex items-center justify-center min-h-screen bg-gray-50">
-        <div className="bg-white p-8 rounded-lg shadow-lg max-w-md w-full">
-          <div className="text-xl font-semibold text-red-600 mb-4">Error: {error}</div>
-          <button onClick={() => { setError(null); setData(null); }}
-            className="px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700">Try Again</button>
+      <div className={`flex items-center justify-center min-h-screen p-3 ${t.page}`}>
+        <div className={`p-6 sm:p-8 rounded-lg shadow-lg max-w-md w-full ${t.card}`}>
+          <div className="text-lg sm:text-xl font-semibold text-red-500 mb-4">Error: {error}</div>
+          {!readOnly && <button onClick={() => { setError(null); setData(null); }} className="px-4 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 text-sm">Try Again</button>}
         </div>
       </div>
     );
   }
 
+  const calMap = data?.calendar?.map || {};
+  const firstOfMonth = new Date(calYear, calMonth, 1);
+  const startDow = firstOfMonth.getDay();
+  const daysInMonth = new Date(calYear, calMonth + 1, 0).getDate();
+
+  const gridCells = [];
+  for (let i = 0; i < startDow; i++) gridCells.push(null);
+  for (let d = 1; d <= daysInMonth; d++) gridCells.push(d);
+  while (gridCells.length % 7 !== 0) gridCells.push(null);
+
+  const dateKeyFor = (day) => `${calYear}-${pad2(calMonth + 1)}-${pad2(day)}`;
+
+  const realNow = new Date();
+  const currentMonthKey = `${realNow.getFullYear()}-${pad2(realNow.getMonth() + 1)}`;
+  const hasGlobalStats = Object.keys(globalStats).length > 0;
+
+  const { perDateInfo: difficultyPerDateInfo, perComboBest, comboCounts, monthlyDifficultyCounts } = computeGlobalDifficultyInsights();
+
+  // Average difficulty across ALL days in a month (not just ones you solved) — built
+  // straight from globalStats, independent of your personal completion status.
+  const monthlyDifficultyCountsAll = {};
+  Object.entries(globalStats).forEach(([dateKey, g]) => {
+    if (!g.difficulty) return;
+    const monthKey = dateKey.slice(0, 7);
+    if (!monthlyDifficultyCountsAll[monthKey]) monthlyDifficultyCountsAll[monthKey] = {};
+    monthlyDifficultyCountsAll[monthKey][g.difficulty] = (monthlyDifficultyCountsAll[monthKey][g.difficulty] || 0) + 1;
+  });
+
+  // Build monthly summary WITHOUT mutating shared state -- fresh objects every render
+  const monthlyStatsRaw = {};
+  Object.entries(data?.calendar?.monthlyStats || {}).forEach(([k, v]) => {
+    monthlyStatsRaw[k] = { ...v, beatMedian: 0, medianComparisons: 0 };
+  });
+  if (hasGlobalStats && data?.raw) {
+    data.raw.forEach(entry => {
+      const dateStr = entry['Puzzle Date'] || entry['puzzle date'] || entry.puzzleDate;
+      const d = parseCsvDate(dateStr);
+      if (!d) return;
+      const key = toDateKey(d);
+      const g = globalStats[key];
+      if (!g || g.medianSeconds == null) return;
+      const monthKey = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}`;
+      if (!monthlyStatsRaw[monthKey]) return;
+      const time = parseFloat(entry['Adjusted Time'] || entry['adjusted time'] || entry.adjustedTime);
+      if (isNaN(time)) return;
+      monthlyStatsRaw[monthKey].medianComparisons += 1;
+      if (time < g.medianSeconds) monthlyStatsRaw[monthKey].beatMedian += 1;
+    });
+  }
+
+  const monthlyStats = Object.entries(monthlyStatsRaw)
+    .filter(([key]) => key !== currentMonthKey)
+    .sort(([a], [b]) => (a < b ? 1 : -1));
+
+  const highlightClass = darkMode ? 'bg-yellow-600 text-gray-900 font-bold rounded px-1' : 'bg-yellow-300 text-gray-900 font-bold rounded px-1';
+
+  const monthAvgDiffs = monthlyStats.map(([key]) => avgDifficultyFromCounts(monthlyDifficultyCountsAll[key])).filter(v => v != null);
+  const maxAvgDiff = monthAvgDiffs.length ? Math.max(...monthAvgDiffs) : null;
+  const minAvgDiff = monthAvgDiffs.length ? Math.min(...monthAvgDiffs) : null;
+
+  const beatMedianCounts = monthlyStats.map(([, stats]) => stats.medianComparisons ? stats.beatMedian : null).filter(v => v != null);
+  const maxBeatMedian = beatMedianCounts.length ? Math.max(...beatMedianCounts) : null;
+
+  const cutoffDate = (() => {
+    const parts = streakCutoff.split('-').map(Number);
+    if (parts.length !== 3 || parts.some(isNaN)) return new Date(2000, 0, 1);
+    return new Date(parts[0], parts[1] - 1, parts[2]);
+  })();
+  const fullSequence = data?.calendar?.sequence || [];
+  const streakSequence = fullSequence.filter(item => item.dateObj >= cutoffDate);
+  const streaks = computeAllStreaks(streakSequence);
+  const streakRows = [
+    { label: 'Longest Green Streak', s: streaks.green },
+    { label: 'Longest Red Streak', s: streaks.red },
+    { label: 'Longest White Streak', s: streaks.white },
+    { label: 'Longest Streak w/o Green', s: streaks.noGreen },
+    { label: 'Longest Streak w/o Red', s: streaks.noRed },
+    { label: 'Longest Streak w/o White', s: streaks.noWhite },
+  ];
+
+  const rankLabel = (r) => r === 1 ? '1st (fastest so far)' : r === 2 ? '2nd fastest so far' : r === 3 ? '3rd fastest so far' : `${r}th fastest so far`;
+
+  const availableDifficulties = sortDifficulties(Array.from(new Set(Object.values(globalStats).map(g => g.difficulty).filter(Boolean))));
+
+  const chartDataWithDifficulty = chartData.map(pt => {
+    const d = parseCsvDate(pt.date);
+    const key = d ? toDateKey(d) : null;
+    const g = key ? globalStats[key] : null;
+    return { ...pt, difficulty: g?.difficulty ?? null };
+  });
+  const displayChartData = selectedDifficulty === 'All'
+    ? chartDataWithDifficulty
+    : chartDataWithDifficulty.filter(pt => pt.difficulty === selectedDifficulty);
+
+  const getFilteredDayStats = (day) => {
+    if (!data?.raw) return null;
+    const entries = data.raw.filter(entry => (entry['Day of Week'] || entry['day of week'] || entry.dayOfWeek || '').trim() === day);
+    const filtered = selectedDifficulty === 'All' ? entries : entries.filter(entry => {
+      const d = parseCsvDate(entry['Puzzle Date'] || entry['puzzle date'] || entry.puzzleDate);
+      const key = d ? toDateKey(d) : null;
+      return key && globalStats[key]?.difficulty === selectedDifficulty;
+    });
+    const withTimes = filtered
+      .map(entry => ({
+        time: parseFloat(entry['Adjusted Time'] || entry['adjusted time'] || entry.adjustedTime),
+        date: entry['Puzzle Date'] || entry['puzzle date'] || entry.puzzleDate
+      }))
+      .filter(x => !isNaN(x.time));
+    if (withTimes.length === 0) return null;
+    const sorted = [...withTimes].sort((a, b) => a.time - b.time);
+    const times = sorted.map(x => x.time);
+    const q1 = times[Math.floor(times.length * 0.25)];
+    const median = times[Math.floor(times.length * 0.5)];
+    const q3 = times[Math.floor(times.length * 0.75)];
+    const min = times[0];
+    const max = times[times.length - 1];
+    const minDate = sorted[0].date;
+    const mostRecent = withTimes[withTimes.length - 1];
+    return { count: withTimes.length, min, max, q1, median, q3, minDate, mostRecentTime: mostRecent.time, mostRecentDate: mostRecent.date };
+  };
+
+  const dayStatsList = daysOfWeek.map(day => ({ day, stats: getFilteredDayStats(day) })).filter(x => x.stats);
+  const distMaxValue = dayStatsList.length ? Math.max(...dayStatsList.map(x => x.stats.max)) : 1;
+
+  const weekOrderSunFirst = ['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'];
+  const topTenByDay = {};
+  weekOrderSunFirst.forEach(day => {
+    topTenByDay[day] = [...(data?.averages?.[day]?.values || [])].sort((a, b) => a.time - b.time).slice(0, 10);
+  });
+
   return (
-    <div className="p-6 bg-gray-50 min-h-screen">
+    <div className={`p-3 sm:p-6 min-h-screen ${t.page}`}>
       <div className="max-w-7xl mx-auto">
-        <div className="flex justify-between items-center mb-2">
-          <h1 className="text-3xl font-bold text-gray-800">Crossword Solve Times</h1>
-          <button onClick={() => { setData(null); setChartData([]); setSelectedDay('All'); }}
-            className="px-4 py-2 bg-gray-200 text-gray-700 rounded-lg hover:bg-gray-300 text-sm">
-            Upload New File
-          </button>
+        <div className="flex flex-col sm:flex-row sm:justify-between sm:items-center gap-2 mb-2">
+          <h1 className={`text-xl sm:text-3xl font-bold ${t.textPrimary}`}>Crossword Solve Times</h1>
+          <div className="flex gap-2">
+            <DarkModeToggle />
+            {!readOnly && (
+              <button onClick={() => { setData(null); setChartData([]); setSelectedDay('All'); }}
+                className={`px-3 py-1.5 rounded-lg text-xs sm:text-sm ${t.inactiveBtn}`}>
+                Upload New File
+              </button>
+            )}
+          </div>
         </div>
-        <p className="text-gray-600 mb-2">Individual solve times and running averages by day of week</p>
-        <p className="text-sm text-gray-500 mb-6">
+        <p className={`text-xs sm:text-base mb-1 sm:mb-2 ${t.textSecondary}`}>Individual solve times and running averages by day of week (Daily puzzles only)</p>
+        <p className={`text-[11px] sm:text-sm mb-4 sm:mb-6 ${t.textSecondary}`}>
           Total puzzles: {data?.raw.length || 0} | Date range: {data?.raw[0]?.['Puzzle Date']} to {data?.raw[data.raw.length - 1]?.['Puzzle Date']}
         </p>
 
-        <div className="mb-6 flex flex-wrap gap-2">
+        {/* Global Stats upload card */}
+        {!readOnly && <div className={`p-3 sm:p-4 rounded-lg shadow-lg mb-4 sm:mb-6 ${t.card}`}>
+          <h2 className={`text-sm sm:text-base font-bold mb-2 ${t.textPrimary}`}>Global Stats (optional)</h2>
+          <p className={`text-[11px] sm:text-xs mb-2 ${t.textSecondary}`}>
+            {hasGlobalStats
+              ? `${Object.keys(globalStats).length} day(s) of global stats cached — persists across visits, no need to re-upload.`
+              : 'Upload your xwstats_global_stats.csv (from the scraper) to unlock difficulty filtering, beat-median tracking, and personal bests by difficulty.'}
+          </p>
+          <div className="flex flex-wrap items-center gap-2 mb-2">
+            <label className={`text-xs sm:text-sm px-3 py-1.5 rounded-lg cursor-pointer ${t.inactiveBtn}`}>
+              Choose File
+              <input type="file" accept=".csv" onChange={handleGlobalFileUpload} className="hidden" />
+            </label>
+            {hasGlobalStats && (
+              <button onClick={clearGlobalStatsCache} className={`text-xs sm:text-sm px-3 py-1.5 rounded-lg ${t.inactiveBtn}`}>Clear Cache</button>
+            )}
+          </div>
+          <details className="mb-2">
+            <summary className={`text-[11px] sm:text-xs cursor-pointer ${t.textSecondary}`}>Or paste CSV contents (useful on mobile)</summary>
+            <textarea value={globalPasteText} onChange={(e) => setGlobalPasteText(e.target.value)} placeholder="Paste global stats CSV here..." rows={4}
+              className={`w-full text-xs p-2 rounded border mt-2 mb-2 ${t.inputBg}`} />
+            <button onClick={handleGlobalPasteLoad} disabled={!globalPasteText.trim()}
+              className="px-3 py-1.5 bg-blue-600 text-white rounded-lg hover:bg-blue-700 text-xs sm:text-sm disabled:opacity-40 disabled:cursor-not-allowed">
+              Merge Pasted Data
+            </button>
+          </details>
+          {globalStatusMsg && <p className={`text-[11px] sm:text-xs ${t.textSecondary}`}>{globalStatusMsg}</p>}
+        </div>}
+
+        <div className="mb-4 sm:mb-6 flex flex-wrap gap-1.5 sm:gap-2">
           <button onClick={() => handleDayFilter('All')}
-            className={`px-4 py-2 rounded-lg font-medium transition-colors ${selectedDay === 'All' ? 'bg-blue-600 text-white' : 'bg-white text-gray-700 hover:bg-gray-100'}`}>
+            className={`px-2.5 sm:px-4 py-1.5 sm:py-2 rounded-lg text-xs sm:text-base font-medium transition-colors ${selectedDay === 'All' ? 'bg-blue-600 text-white' : t.inactiveBtn}`}>
             All Days
           </button>
-          {daysOfWeek.map(day => (
-            <button key={day} onClick={() => handleDayFilter(day)}
-              className={`px-4 py-2 rounded-lg font-medium transition-colors ${selectedDay === day ? 'text-white' : 'bg-white text-gray-700 hover:bg-gray-100'}`}
-              style={selectedDay === day ? { backgroundColor: dayColors[day] } : {}}>
-              {dayNames[day]} ({data?.averages[day]?.count || 0})
-            </button>
-          ))}
+          {daysOfWeek.map(day => {
+            const dayCount = data?.averages[day]?.count || 0;
+            return (
+              <button key={day} onClick={() => handleDayFilter(day)}
+                className={`px-2.5 sm:px-4 py-1.5 sm:py-2 rounded-lg text-xs sm:text-base font-medium transition-colors ${selectedDay === day ? 'text-white' : t.inactiveBtn}`}
+                style={selectedDay === day ? { backgroundColor: dayColors[day] } : {}}>
+                {dayNames[day]} ({dayCount})
+              </button>
+            );
+          })}
         </div>
 
-        <div className="bg-white p-6 rounded-lg shadow-lg mb-6">
-          <h2 className="text-xl font-bold mb-4 text-gray-800">
+        {hasGlobalStats && availableDifficulties.length > 0 && (
+          <div className="mb-4 sm:mb-6 flex flex-wrap items-center gap-1.5 sm:gap-2">
+            <span className={`text-xs sm:text-sm ${t.textSecondary}`}>Difficulty (applies to chart + distribution below):</span>
+            <button onClick={() => setSelectedDifficulty('All')}
+              className={`px-2.5 sm:px-3 py-1 sm:py-1.5 rounded-lg text-xs sm:text-sm font-medium ${selectedDifficulty === 'All' ? 'bg-blue-600 text-white' : t.inactiveBtn}`}>
+              All
+            </button>
+            {availableDifficulties.map(diff => (
+              <button key={diff} onClick={() => setSelectedDifficulty(diff)}
+                className={`px-2.5 sm:px-3 py-1 sm:py-1.5 rounded-lg text-xs sm:text-sm font-medium ${selectedDifficulty === diff ? 'bg-blue-600 text-white' : t.inactiveBtn}`}>
+                {diff}
+              </button>
+            ))}
+          </div>
+        )}
+
+        <div className={`p-3 sm:p-6 rounded-lg shadow-lg mb-4 sm:mb-6 ${t.card}`}>
+          <h2 className={`text-base sm:text-xl font-bold mb-3 sm:mb-4 ${t.textPrimary}`}>
             {selectedDay === 'All' ? 'All Solve Times' : `${dayNames[selectedDay]} Solve Times`}
           </h2>
-          <div className="text-sm text-gray-600 mb-2">
-            Showing {chartData.length} {selectedDay === 'All' ? 'data points' : `${dayNames[selectedDay]} solves`}
-          </div>
-          <ResponsiveContainer width="100%" height={500}>
-            <LineChart data={chartData} margin={{ top: 20, right: 30, left: 100, bottom: 60 }}>
-              <CartesianGrid strokeDasharray="3 3" />
-              <XAxis dataKey="dateObj" type="number" domain={['dataMin', 'dataMax']} scale="time"
-                tickFormatter={(ts) => new Date(ts).toISOString().split('T')[0]}
-                ticks={(() => {
-                  if (!chartData.length) return undefined;
-                  const minDate = new Date(Math.min(...chartData.map(d => d.dateObj)));
-                  const maxDate = new Date(Math.max(...chartData.map(d => d.dateObj)));
-                  const ticks = [];
-                  const current = new Date(minDate);
-                  current.setMonth(current.getMonth() < 6 ? 0 : 6);
-                  current.setDate(1);
-                  while (current <= maxDate) { ticks.push(current.getTime()); current.setMonth(current.getMonth() + 6); }
-                  return ticks;
-                })()}
-                label={{ value: 'Date', position: 'insideBottom', offset: -5 }}
-                angle={-45} textAnchor="end" height={80} tick={{ fontSize: 10 }} />
-              <YAxis label={{ value: 'Time (MM:SS)', angle: -90, position: 'insideLeft', offset: -10 }}
-                tickFormatter={formatTime}
-                ticks={(() => {
-                  if (!chartData.length) return undefined;
-                  const maxTime = Math.max(...chartData.map(d => d.time || 0));
-                  const interval = selectedDay === 'All' ? 30 * 60 : 15 * 60;
-                  const ticks = [];
-                  for (let i = 0; i <= Math.ceil(maxTime / interval) * interval; i += interval) ticks.push(i);
-                  return ticks;
-                })()}
-              />
-              <Tooltip
-                formatter={(value) => [formatTime(value)]}
-                labelFormatter={(ts, payload) => {
-                  if (payload?.length) { const p = payload[0].payload; return `Date: ${p.date}\nSolve Time: ${formatTime(p.time)}`; }
-                  return '';
-                }}
-                contentStyle={{ whiteSpace: 'pre-line' }} />
-              <Legend />
-              <Line key={`time-${selectedDay}`} type="monotone" dataKey="time"
-                stroke="transparent" strokeWidth={0} dot={<TimeDot r={2} />}
-                name="Solve Time" isAnimationActive={false} />
-              {selectedDay === 'All'
-                ? daysOfWeek.map(day => (
-                    <Line key={day} type="monotone" dataKey={`runningAvg_${day}`}
-                      stroke={dayColors[day]} strokeWidth={2} name={dayNames[day]}
-                      dot={false} isAnimationActive={false} />
-                  ))
-                : <Line type="monotone" dataKey="runningAvg" stroke={dayColors[selectedDay]}
-                    strokeWidth={3} name={`${dayNames[selectedDay]} Avg`} dot={false} isAnimationActive={false} />
-              }
-            </LineChart>
-          </ResponsiveContainer>
+          {displayChartData.length === 0 ? (
+            <div className={`h-[350px] sm:h-[500px] flex items-center justify-center text-sm ${t.textSecondary}`}>No chart data available for this filter.</div>
+          ) : (
+            <>
+              <div className={`text-xs sm:text-sm mb-2 ${t.textSecondary}`}>
+                Showing {displayChartData.length} {selectedDay === 'All' ? 'data points' : `${dayNames[selectedDay]} solves`}
+                {selectedDifficulty !== 'All' ? ` (${selectedDifficulty} only)` : ''}
+              </div>
+              {hasGlobalStats && selectedDifficulty !== 'All' && (
+                <p className={`text-[10px] sm:text-xs mb-2 italic ${t.textSecondary}`}>Running average lines reflect all your solves; the difficulty filter only changes which points are shown.</p>
+              )}
+              <ResponsiveContainer width="100%" height={350}>
+                <LineChart data={displayChartData} margin={{ top: 20, right: 15, left: 40, bottom: 50 }}>
+                  <CartesianGrid strokeDasharray="3 3" stroke={darkMode ? '#374151' : '#e5e7eb'} />
+                  <XAxis
+                    dataKey="dateObj" type="number" domain={['dataMin', 'dataMax']} scale="time"
+                    tickFormatter={(timestamp) => new Date(timestamp).toISOString().split('T')[0]}
+                    angle={-45} textAnchor="end" height={70}
+                    tick={{ fontSize: 9, fill: darkMode ? '#9ca3af' : '#374151' }}
+                  />
+                  <YAxis
+                    tickFormatter={formatTime}
+                    tick={{ fontSize: 10, fill: darkMode ? '#9ca3af' : '#374151' }}
+                    width={38}
+                  />
+                  <Tooltip
+                    formatter={(value, name) => [formatTime(value), name]}
+                    labelFormatter={(timestamp, payload) => {
+                      if (payload && payload.length > 0 && payload[0].payload) {
+                        const p = payload[0].payload;
+                        return `Date: ${p.date}\nSolve Time: ${formatTime(p.time)}${p.difficulty ? `\nDifficulty: ${p.difficulty}` : ''}`;
+                      }
+                      return '';
+                    }}
+                    contentStyle={{ whiteSpace: 'pre-line', fontSize: 12, backgroundColor: darkMode ? '#1f2937' : '#fff', color: darkMode ? '#f3f4f6' : '#111827', border: darkMode ? '1px solid #374151' : '1px solid #e5e7eb' }}
+                  />
+                  <Legend wrapperStyle={{ color: darkMode ? '#e5e7eb' : '#374151', fontSize: 11 }} />
+                  <Line key={`time-${selectedDay}`} type="monotone" dataKey="time" stroke="transparent" strokeWidth={0} dot={<TimeDot r={2} />} name="Solve Time" isAnimationActive={false} />
+                  {selectedDay === 'All' ? (
+                    daysOfWeek.map(day => (
+                      <Line key={day} type="monotone" dataKey={`runningAvg_${day}`} stroke={dayColors[day]} strokeWidth={2} name={dayNames[day]} dot={false} isAnimationActive={false} />
+                    ))
+                  ) : (
+                    <Line type="monotone" dataKey="runningAvg" stroke={dayColors[selectedDay]} strokeWidth={3} name={`${dayNames[selectedDay]} Avg`} dot={false} isAnimationActive={false} />
+                  )}
+                </LineChart>
+              </ResponsiveContainer>
+            </>
+          )}
         </div>
 
         {/* Distribution by Day of Week */}
-        <div className="bg-white p-6 rounded-lg shadow-lg mt-6">
-          <h2 className="text-xl font-bold mb-4 text-gray-800">Distribution by Day of Week</h2>
-          <div className="flex justify-center items-end gap-8 overflow-x-auto py-4">
-            {daysOfWeek.map(day => {
-              const dayData = data?.averages?.[day];
-              if (!dayData || dayData.count === 0) return null;
-              const sorted = [...dayData.allTimes].sort((a, b) => a - b);
-              const q1 = sorted[Math.floor(sorted.length * 0.25)];
-              const median = sorted[Math.floor(sorted.length * 0.5)];
-              const q3 = sorted[Math.floor(sorted.length * 0.75)];
-              const min = sorted[0];
-              const max = sorted[sorted.length - 1];
-              const minDate = dayData.values.find(v => v.time === min)?.date || '';
-              const maxValue = Math.max(...daysOfWeek.map(d => data?.averages?.[d]?.allTimes?.length ? Math.max(...data.averages[d].allTimes) : 0));
-              const scale = (t) => 400 - (t / maxValue) * 360 - 20;
+        <div className={`p-3 sm:p-6 rounded-lg shadow-lg mt-4 sm:mt-6 ${t.card}`}>
+          <h2 className={`text-base sm:text-xl font-bold mb-1 ${t.textPrimary}`}>Distribution by Day of Week</h2>
+          {selectedDifficulty !== 'All' && <p className={`text-[11px] sm:text-xs mb-3 ${t.textSecondary}`}>Filtered to {selectedDifficulty} puzzles only.</p>}
+          <div className="flex justify-start sm:justify-center items-end gap-4 sm:gap-8 overflow-x-auto py-2 sm:py-4">
+            {dayStatsList.map(({ day, stats }) => {
+              const { q1, median, q3, min, max, count, minDate, mostRecentTime, mostRecentDate } = stats;
+              const recentY = 300 - (mostRecentTime / distMaxValue) * 260 - 15;
               return (
-                <div key={day} className="flex flex-col items-center">
-                  <div className="relative" style={{ width: '80px', height: '400px' }}>
-                    <svg width="80" height="400" viewBox="0 0 80 400">
-                      <rect x="20" y={scale(q3)} width="40" height={((q3 - q1) / maxValue) * 360}
+                <div key={day} className="flex flex-col items-center flex-shrink-0">
+                  <div className="relative" style={{ width: '60px', height: '300px' }}>
+                    <svg width="60" height="300" viewBox="0 0 60 300">
+                      <rect x="15" y={300 - (q3 / distMaxValue) * 260 - 15} width="30" height={((q3 - q1) / distMaxValue) * 260}
                         fill={dayColors[day]} fillOpacity="0.3" stroke={dayColors[day]} strokeWidth="2" />
-                      <line x1="20" x2="60" y1={scale(median)} y2={scale(median)} stroke={dayColors[day]} strokeWidth="3" />
-                      <line x1="40" x2="40" y1={scale(q3)} y2={scale(max)} stroke={dayColors[day]} strokeWidth="2" strokeDasharray="3,3" />
-                      <line x1="40" x2="40" y1={scale(q1)} y2={scale(min)} stroke={dayColors[day]} strokeWidth="2" strokeDasharray="3,3" />
-                      <line x1="30" x2="50" y1={scale(max)} y2={scale(max)} stroke={dayColors[day]} strokeWidth="2" />
-                      <line x1="30" x2="50" y1={scale(min)} y2={scale(min)} stroke={dayColors[day]} strokeWidth="2" />
+                      <line x1="15" x2="45" y1={300 - (median / distMaxValue) * 260 - 15} y2={300 - (median / distMaxValue) * 260 - 15} stroke={dayColors[day]} strokeWidth="3" />
+                      <line x1="30" x2="30" y1={300 - (q3 / distMaxValue) * 260 - 15} y2={300 - (max / distMaxValue) * 260 - 15} stroke={dayColors[day]} strokeWidth="2" strokeDasharray="3,3" />
+                      <line x1="30" x2="30" y1={300 - (q1 / distMaxValue) * 260 - 15} y2={300 - (min / distMaxValue) * 260 - 15} stroke={dayColors[day]} strokeWidth="2" strokeDasharray="3,3" />
+                      <line x1="22" x2="38" y1={300 - (max / distMaxValue) * 260 - 15} y2={300 - (max / distMaxValue) * 260 - 15} stroke={dayColors[day]} strokeWidth="2" />
+                      <line x1="22" x2="38" y1={300 - (min / distMaxValue) * 260 - 15} y2={300 - (min / distMaxValue) * 260 - 15} stroke={dayColors[day]} strokeWidth="2" />
+                      <circle cx="30" cy={recentY} r="4.5" fill="#e11d48" stroke={darkMode ? '#111827' : '#fff'} strokeWidth="1.5">
+                        <title>{`Most recent: ${mostRecentDate} — ${formatTime(mostRecentTime)}`}</title>
+                      </circle>
                     </svg>
                   </div>
-                  <div className="text-sm font-semibold mt-2" style={{ color: dayColors[day] }}>{dayNames[day]}</div>
-                  <div className="text-xs text-gray-600 mt-1 text-center">
-                    <div><strong>Count:</strong> {dayData.count}</div>
+                  <div className="text-xs sm:text-sm font-semibold mt-2" style={{ color: dayColors[day] }}>{dayNames[day]}</div>
+                  <div className={`text-[10px] sm:text-xs mt-1 text-center ${t.textSecondary}`}>
+                    <div><strong>Count:</strong> {count}</div>
                     <div>Max: {formatTime(max)}</div>
                     <div>Q3: {formatTime(q3)}</div>
                     <div>Med: {formatTime(median)}</div>
                     <div>Q1: {formatTime(q1)}</div>
                     <div>Min: {formatTime(min)}</div>
-                    <div className="text-gray-500 text-xs mt-1">{minDate}</div>
+                    <div className="text-[9px] sm:text-xs mt-1 opacity-75">{minDate}</div>
                   </div>
                 </div>
               );
             })}
           </div>
+          <p className={`text-[10px] sm:text-xs mt-2 ${t.textSecondary}`}><span className="text-rose-600">●</span> = your most recent solve for that weekday (under the current filter)</p>
         </div>
 
-        {/* Heatmap Calendar */}
-        <div className="bg-white p-6 rounded-lg shadow-lg mt-6">
-          <h2 className="text-xl font-bold mb-4 text-gray-800">Solve Time Calendar</h2>
-          <p className="text-sm text-gray-600 mb-4">Color intensity shows solve time relative to your average for that day (darker = faster).</p>
-          <div className="overflow-x-auto">
-            {(() => {
-              const dateMap = {};
-              data.raw.forEach(entry => {
-                const date = entry['Puzzle Date'];
-                const time = parseFloat(entry['Adjusted Time']);
-                if (date && !isNaN(time)) dateMap[date] = time;
-              });
-              const allTimes = Object.values(dateMap);
-              const minTime = Math.min(...allTimes);
-              const maxTime = Math.max(...allTimes);
-              const getColor = (time) => {
-                if (!time) return '#ebedf0';
-                const intensity = 1 - (time - minTime) / (maxTime - minTime);
-                if (intensity > 0.75) return '#196127';
-                if (intensity > 0.5) return '#239a3b';
-                if (intensity > 0.25) return '#7bc96f';
-                return '#c6e48b';
-              };
-              const calendarStart = new Date(data.raw[0]['Puzzle Date']);
-              calendarStart.setDate(calendarStart.getDate() - calendarStart.getDay());
-              const calendarEnd = new Date(data.raw[data.raw.length - 1]['Puzzle Date']);
-              calendarEnd.setDate(calendarEnd.getDate() + (6 - calendarEnd.getDay()));
-              const weeks = [];
-              let current = new Date(calendarStart);
-              while (current <= calendarEnd) {
-                const week = [];
-                for (let i = 0; i < 7; i++) {
-                  const dateStr = current.toISOString().split('T')[0];
-                  week.push({ date: dateStr, time: dateMap[dateStr] || null });
-                  current.setDate(current.getDate() + 1);
-                }
-                weeks.push(week);
+        {/* Monthly Calendar View */}
+        <div className={`p-3 sm:p-6 rounded-lg shadow-lg mt-4 sm:mt-6 ${t.card}`}>
+          <div className="flex justify-between items-center mb-3 sm:mb-4">
+            <button onClick={goToPrevMonth} className="text-blue-500 font-medium hover:underline text-xs sm:text-base">
+              ← {monthNames[calMonth === 0 ? 11 : calMonth - 1]}
+            </button>
+            <h2 className={`text-sm sm:text-xl font-bold ${t.textPrimary}`}>{monthNames[calMonth]} {calYear}</h2>
+            <button onClick={goToNextMonth} className="text-blue-500 font-medium hover:underline text-xs sm:text-base">
+              {monthNames[calMonth === 11 ? 0 : calMonth + 1]} →
+            </button>
+          </div>
+
+          {hasGlobalStats && (
+            <div className="flex flex-wrap items-center gap-2 mb-3">
+              <span className={`text-xs sm:text-sm ${t.textSecondary}`}>Medals based on:</span>
+              <button onClick={() => setMedalMode('weekday')}
+                className={`px-2.5 py-1 rounded-lg text-xs sm:text-sm font-medium ${medalMode === 'weekday' ? 'bg-blue-600 text-white' : t.inactiveBtn}`}>
+                Weekday
+              </button>
+              <button onClick={() => setMedalMode('difficulty')}
+                className={`px-2.5 py-1 rounded-lg text-xs sm:text-sm font-medium ${medalMode === 'difficulty' ? 'bg-blue-600 text-white' : t.inactiveBtn}`}>
+                Weekday + Difficulty
+              </button>
+            </div>
+          )}
+
+          <div className="grid grid-cols-7 gap-1 sm:gap-2 mb-1 sm:mb-2">
+            {['S','M','T','W','T','F','S'].map((d, i) => (
+              <div key={i} className={`text-center text-[9px] sm:text-xs font-semibold ${t.textSecondary}`}>{d}</div>
+            ))}
+          </div>
+
+          <div className="grid grid-cols-7 gap-1 sm:gap-2">
+            {gridCells.map((day, idx) => {
+              if (day === null) return <div key={idx} className={`aspect-square rounded-md sm:rounded-lg ${t.emptyCell}`} />;
+              const dKey = dateKeyFor(day);
+              const entry = calMap[dKey];
+              const g = globalStats[dKey];
+              const gInfo = difficultyPerDateInfo[dKey];
+              let cellClass = t.neutralCell;
+              if (entry?.colorCategory === 'green') cellClass = t.greenCell;
+              if (entry?.colorCategory === 'red') cellClass = t.redCell;
+
+              const activeMedalType = medalMode === 'weekday' ? entry?.medal : gInfo?.medal;
+              const medal = medalEmoji(activeMedalType);
+              const statusIcon = !entry || !entry.solved
+                ? <span className={`${darkMode ? 'text-gray-600' : 'text-gray-300'} text-[10px] sm:text-sm`}>?</span>
+                : entry.cheated
+                  ? <span className="text-blue-500 text-[10px] sm:text-sm">★</span>
+                  : <span className="text-yellow-500 text-[10px] sm:text-sm">★</span>;
+
+              let tooltip = !entry || !entry.solved
+                ? `${dKey}: not completed`
+                : `${dKey} (${entry.dow}): ${formatTime(entry.time)}` +
+                  (entry.avg != null
+                    ? ` | avg of last ${entry.windowSize} ${entry.dow}s: ${formatTime(Math.round(entry.avg))} (${entry.pctDiff >= 0 ? '+' : ''}${(entry.pctDiff * 100).toFixed(1)}%)`
+                    : ' | not enough same-weekday history yet to compare') +
+                  ` | Weekday rank: ${rankLabel(entry.rank)}`;
+              if (g) {
+                tooltip += ` | Difficulty: ${g.difficulty || 'unknown'}`;
+                if (g.medianSolveTimeStr) tooltip += ` | Global median: ${g.medianSolveTimeStr}`;
               }
-              const monthLabels = [];
-              let lastMonth = -1;
-              weeks.forEach((week, weekIdx) => {
-                const month = new Date(week[0].date).getMonth();
-                if (month !== lastMonth && weekIdx > 0) {
-                  monthLabels.push({ weekIdx, label: new Date(week[0].date).toLocaleDateString('en-US', { month: 'short' }) });
-                  lastMonth = month;
-                }
-              });
+              if (gInfo) {
+                tooltip += ` | ${gInfo.difficulty} ${gInfo.dow}s rank: ${rankLabel(gInfo.rank)}`;
+              }
+
               return (
-                <div className="inline-block">
-                  <div className="flex mb-1">
-                    <div style={{ width: '30px' }}></div>
-                    {monthLabels.map(({ weekIdx, label }) => (
-                      <div key={weekIdx} className="text-xs text-gray-600"
-                        style={{ position: 'relative', left: `${weekIdx * 14}px`, width: '40px' }}>{label}</div>
-                    ))}
+                <div key={idx} title={tooltip} className={`aspect-square rounded-md sm:rounded-lg p-0.5 sm:p-2 flex flex-col justify-between ${cellClass}`}>
+                  <div className="flex justify-between items-start leading-none">
+                    <span className="text-xs sm:text-lg">{medal || ''}</span>
+                    {statusIcon}
                   </div>
-                  <div className="flex">
-                    <div className="flex flex-col mr-2">
-                      <div style={{ height: '12px' }}></div>
-                      {['Sun','Mon','Tue','Wed','Thu','Fri','Sat'].map((day, idx) => (
-                        <div key={day} className="text-xs text-gray-600"
-                          style={{ height: '12px', lineHeight: '12px', display: idx % 2 === 1 ? 'block' : 'none' }}>{day}</div>
-                      ))}
-                    </div>
-                    <div className="flex gap-1">
-                      {weeks.map((week, weekIdx) => (
-                        <div key={weekIdx} className="flex flex-col gap-1">
-                          {week.map((day, dayIdx) => (
-                            <div key={dayIdx} className="group relative"
-                              style={{ width: '12px', height: '12px', backgroundColor: getColor(day.time),
-                                border: '1px solid rgba(0,0,0,0.1)', borderRadius: '2px', cursor: day.time ? 'pointer' : 'default' }}
-                              title={day.time ? `${day.date}: ${formatTime(day.time)}` : day.date}>
-                              {day.time && (
-                                <div className="hidden group-hover:block absolute z-10 bg-gray-800 text-white text-xs rounded py-1 px-2 whitespace-nowrap"
-                                  style={{ bottom: '100%', left: '50%', transform: 'translateX(-50%)', marginBottom: '4px' }}>
-                                  {day.date}: {formatTime(day.time)}
-                                </div>
-                              )}
-                            </div>
-                          ))}
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-2 mt-4 text-xs text-gray-600">
-                    <span>Slower</span>
-                    <div className="flex gap-1">
-                      {['#ebedf0','#c6e48b','#7bc96f','#239a3b','#196127'].map(color => (
-                        <div key={color} style={{ width: '12px', height: '12px', backgroundColor: color, border: '1px solid rgba(0,0,0,0.1)' }}></div>
-                      ))}
-                    </div>
-                    <span>Faster</span>
+                  <div className="flex flex-col leading-tight">
+                    <span className={`text-[8px] sm:text-xs ${t.textSecondary}`}>{day}</span>
+                    {entry?.solved && <span className={`text-[8px] sm:text-sm font-bold truncate ${t.textPrimary}`}>{formatTime(entry.time)}</span>}
+                    {g?.difficulty && <span className={`text-[7px] sm:text-[10px] truncate ${t.textSecondary}`}>{g.difficulty}</span>}
                   </div>
                 </div>
               );
-            })()}
+            })}
+          </div>
+
+          <div className={`flex flex-wrap items-center gap-2 sm:gap-4 mt-3 sm:mt-4 text-[9px] sm:text-xs ${t.textSecondary}`}>
+            <div className="flex items-center gap-1"><span className="text-yellow-500">★</span> Solved</div>
+            <div className="flex items-center gap-1"><span className="text-blue-500">★</span> Cheats</div>
+            <div className="flex items-center gap-1"><span className={darkMode ? 'text-gray-600' : 'text-gray-300'}>?</span> Not completed</div>
+            <div className="flex items-center gap-1"><div className={`w-2.5 h-2.5 sm:w-3 sm:h-3 rounded ${t.greenCell}`} /> ≥20% faster</div>
+            <div className="flex items-center gap-1"><div className={`w-2.5 h-2.5 sm:w-3 sm:h-3 rounded ${t.redCell}`} /> ≥20% slower</div>
+            <div className="flex items-center gap-1 w-full sm:w-auto">
+              🥇🥈🥉 Fastest/2nd/3rd for that {medalMode === 'weekday' ? 'weekday' : 'weekday + difficulty combo'}, so far
+            </div>
+            <div className="italic opacity-75 w-full sm:w-auto">Hover/tap a day for the exact math (both rankings shown regardless of toggle)</div>
           </div>
         </div>
+
+        {/* Longest Streaks */}
+        <div className={`p-3 sm:p-6 rounded-lg shadow-lg mt-4 sm:mt-6 ${t.card}`}>
+          <h2 className={`text-base sm:text-xl font-bold mb-3 sm:mb-4 ${t.textPrimary}`}>Longest Streaks</h2>
+          {readOnly ? (
+            <p className={`text-xs sm:text-sm mb-4 ${t.textSecondary}`}>Streaks since Sept 1, 2025.</p>
+          ) : (
+            <div className="flex flex-wrap items-center gap-2 mb-4">
+              <span className={`text-xs sm:text-sm ${t.textSecondary}`}>Exclude streaks before:</span>
+              <button onClick={() => setStreakCutoff('2025-09-01')}
+                className={`px-3 py-1.5 rounded-lg text-xs sm:text-sm font-medium ${streakCutoff === '2025-09-01' ? 'bg-blue-600 text-white' : t.inactiveBtn}`}>
+                Sept 1, 2025
+              </button>
+              <button onClick={() => setStreakCutoff('2023-09-01')}
+                className={`px-3 py-1.5 rounded-lg text-xs sm:text-sm font-medium ${streakCutoff === '2023-09-01' ? 'bg-blue-600 text-white' : t.inactiveBtn}`}>
+                Sept 1, 2023
+              </button>
+            </div>
+          )}
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs sm:text-sm text-left">
+              <thead>
+                <tr className={`border-b ${t.tableBorder} ${t.textSecondary}`}>
+                  <th className="py-2 pr-2 sm:pr-4">Streak</th>
+                  <th className="py-2 pr-2 sm:pr-4 text-center">Length</th>
+                  <th className="py-2 pr-2 sm:pr-4">Occurred</th>
+                </tr>
+              </thead>
+              <tbody>
+                {streakRows.map(({ label, s }) => (
+                  <tr key={label} className={`border-b ${t.tableBorder}`}>
+                    <td className={`py-2 pr-2 sm:pr-4 font-medium ${t.textPrimary}`}>{label}</td>
+                    <td className={`py-2 pr-2 sm:pr-4 text-center font-semibold ${t.textPrimary}`}>{s?.length || 0}</td>
+                    <td className={`py-2 pr-2 sm:pr-4 ${t.textSecondary}`}>{s?.length ? (s.start === s.end ? s.start : `${s.start} to ${s.end}`) : '-'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        {/* Top 10 Times by Day of Week */}
+        <div className={`p-3 sm:p-6 rounded-lg shadow-lg mt-4 sm:mt-6 ${t.card}`}>
+          <h2 className={`text-base sm:text-xl font-bold mb-3 sm:mb-4 ${t.textPrimary}`}>Top 10 Times by Day of Week</h2>
+          <div className="overflow-x-auto">
+            <table className="w-full text-[10px] sm:text-sm text-left">
+              <thead>
+                <tr className={`border-b ${t.tableBorder} ${t.textSecondary}`}>
+                  <th className="py-2 pr-2 sm:pr-4">#</th>
+                  {weekOrderSunFirst.map(day => (
+                    <th key={day} className="py-2 px-1 sm:px-2 text-center whitespace-nowrap" style={{ color: dayColors[day] }}>{dayNames[day]}</th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {Array.from({ length: 10 }).map((_, i) => (
+                  <tr key={i} className={`border-b ${t.tableBorder}`}>
+                    <td className={`py-2 pr-2 sm:pr-4 font-medium ${t.textSecondary}`}>{i + 1}</td>
+                    {weekOrderSunFirst.map(day => {
+                      const entry = topTenByDay[day][i];
+                      return (
+                        <td key={day} className={`py-2 px-1 sm:px-2 text-center ${t.textPrimary}`}>
+                          {entry ? (
+                            <div>
+                              <div className="font-semibold">{formatTime(entry.time)}</div>
+                              <div className={`text-[8px] sm:text-[10px] ${t.textSecondary}`}>{entry.date}</div>
+                            </div>
+                          ) : <span className={t.textSecondary}>-</span>}
+                        </td>
+                      );
+                    })}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        {/* Personal Bests by Weekday & Difficulty */}
+        {hasGlobalStats && availableDifficulties.length > 0 && (() => {
+          const weekOrderSunFirst = ['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'];
+          const shortDayName = { 'Su': 'Sun', 'Mo': 'Mon', 'Tu': 'Tue', 'We': 'Wed', 'Th': 'Thu', 'Fr': 'Fri', 'Sa': 'Sat' };
+          return (
+            <div className={`p-3 sm:p-6 rounded-lg shadow-lg mt-4 sm:mt-6 ${t.card}`}>
+              <h2 className={`text-base sm:text-xl font-bold mb-1 ${t.textPrimary}`}>Personal Bests by Weekday & Difficulty</h2>
+              <p className={`text-[10px] sm:text-xs mb-3 ${t.textSecondary}`}>Your fastest recorded time and number of solves for each weekday/difficulty combination.</p>
+              <div className="overflow-x-auto">
+                <table className="w-full text-[10px] sm:text-sm text-left">
+                  <thead>
+                    <tr className={`border-b ${t.tableBorder} ${t.textSecondary}`}>
+                      <th className="py-2 pr-2 sm:pr-4">Difficulty</th>
+                      {weekOrderSunFirst.map(day => <th key={day} className="py-2 px-1 sm:px-2 text-center whitespace-nowrap">{shortDayName[day]}</th>)}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {availableDifficulties.map(diff => (
+                      <tr key={diff} className={`border-b ${t.tableBorder}`}>
+                        <td className={`py-2 pr-2 sm:pr-4 font-medium whitespace-nowrap ${t.textPrimary}`}>{diff}</td>
+                        {weekOrderSunFirst.map(day => {
+                          const best = perComboBest[`${day}|${diff}`];
+                          const cnt = comboCounts[`${day}|${diff}`] || 0;
+                          return (
+                            <td key={day} className={`py-2 px-1 sm:px-2 text-center ${t.textPrimary}`}>
+                              {best ? (
+                                <div>
+                                  <div className="font-semibold">{formatTime(best.seconds)}</div>
+                                  <div className={`text-[8px] sm:text-[10px] ${t.textSecondary}`}>{best.date}</div>
+                                  <div className={`text-[8px] sm:text-[10px] ${t.textSecondary}`}>{cnt} solve{cnt === 1 ? '' : 's'}</div>
+                                </div>
+                              ) : <span className={t.textSecondary}>-</span>}
+                            </td>
+                          );
+                        })}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          );
+        })()}
+
+        {/* Monthly Summary Table */}
+        <div className={`p-3 sm:p-6 rounded-lg shadow-lg mt-4 sm:mt-6 ${t.card}`}>
+          <h2 className={`text-base sm:text-xl font-bold mb-3 sm:mb-4 ${t.textPrimary}`}>Monthly Summary</h2>
+          <p className={`text-[10px] sm:text-xs mb-3 ${t.textSecondary}`}>"Not Completed" includes days marked unsolved and days with no puzzle entry at all.</p>
+          {monthlyStats.length === 0 ? (
+            <div className={`text-sm ${t.textSecondary}`}>No completed months yet.</div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs sm:text-sm text-left">
+                <thead>
+                  <tr className={`border-b ${t.tableBorder} ${t.textSecondary}`}>
+                    <th className="py-2 pr-2 sm:pr-4 whitespace-nowrap">Month</th>
+                    <th className="py-2 pr-2 sm:pr-4 text-center">Green</th>
+                    <th className="py-2 pr-2 sm:pr-4 text-center">Red</th>
+                    <th className="py-2 pr-2 sm:pr-4 text-center">G−R</th>
+                    <th className="py-2 pr-2 sm:pr-4 text-center">Medals</th>
+                    <th className="py-2 pr-2 sm:pr-4 text-center whitespace-nowrap">Not Done</th>
+                    {hasGlobalStats && <th className="py-2 pr-2 sm:pr-4 text-center whitespace-nowrap">Beat Median</th>}
+                    {hasGlobalStats && <th className="py-2 pr-2 sm:pr-4 text-center whitespace-nowrap">Avg Difficulty</th>}
+                  </tr>
+                </thead>
+                <tbody>
+                  {monthlyStats.map(([key, stats]) => {
+                    const avgDiff = avgDifficultyFromCounts(monthlyDifficultyCountsAll[key]);
+                    return (
+                      <tr key={key} className={`border-b ${t.tableBorder}`}>
+                        <td className={`py-2 pr-2 sm:pr-4 font-medium whitespace-nowrap ${t.textPrimary}`}>{stats.label}</td>
+                        <td className="py-2 pr-2 sm:pr-4 text-center text-emerald-500 font-semibold">{stats.green}</td>
+                        <td className="py-2 pr-2 sm:pr-4 text-center text-orange-500 font-semibold">{stats.red}</td>
+                        <td className={`py-2 pr-2 sm:pr-4 text-center font-semibold ${t.textPrimary}`}>{stats.green - stats.red > 0 ? '+' : ''}{stats.green - stats.red}</td>
+                        <td className={`py-2 pr-2 sm:pr-4 text-center ${t.textPrimary}`}>{stats.medals}</td>
+                        <td className={`py-2 pr-2 sm:pr-4 text-center ${t.textPrimary}`}>{stats.notCompleted === 0 ? '-' : stats.notCompleted}</td>
+                        {hasGlobalStats && (
+                          <td className={`py-2 pr-2 sm:pr-4 text-center ${t.textPrimary}`}>
+                            <span className={stats.medianComparisons && stats.beatMedian === maxBeatMedian ? highlightClass : ''}>
+                              {stats.medianComparisons ? `${stats.beatMedian}/${stats.medianComparisons}` : '-'}
+                            </span>
+                          </td>
+                        )}
+                        {hasGlobalStats && (
+                          <td className={`py-2 pr-2 sm:pr-4 text-center ${t.textPrimary}`}>
+                            <span className={avgDiff != null && (avgDiff === maxAvgDiff || avgDiff === minAvgDiff) ? highlightClass : 'font-semibold'}>
+                              {avgDiff != null ? avgDiff.toFixed(2) : '-'}
+                            </span>
+                          </td>
+                        )}
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+
+        {/* Monthly Difficulty Breakdown */}
+        {hasGlobalStats && availableDifficulties.length > 0 && (() => {
+          const breakdownRows = Object.entries(monthlyDifficultyCountsAll)
+            .filter(([key]) => key !== currentMonthKey)
+            .sort(([a], [b]) => (a < b ? 1 : -1));
+          const diffColumnMax = {};
+          availableDifficulties.forEach(diff => {
+            const vals = breakdownRows.map(([, counts]) => counts[diff]).filter(v => typeof v === 'number');
+            diffColumnMax[diff] = vals.length ? Math.max(...vals) : null;
+          });
+          return (
+            <div className={`p-3 sm:p-6 rounded-lg shadow-lg mt-4 sm:mt-6 mb-4 ${t.card}`}>
+              <h2 className={`text-base sm:text-xl font-bold mb-1 ${t.textPrimary}`}>Monthly Difficulty Breakdown</h2>
+              <p className={`text-[10px] sm:text-xs mb-3 ${t.textSecondary}`}>Counts and Avg Difficulty reflect every day with global data that month, regardless of whether you solved it. Avg Difficulty score: 1 = Very Easy, 5 = Very Hard.</p>
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs sm:text-sm text-left">
+                  <thead>
+                    <tr className={`border-b ${t.tableBorder} ${t.textSecondary}`}>
+                      <th className="py-2 pr-2 sm:pr-4 whitespace-nowrap">Month</th>
+                      {availableDifficulties.map(diff => <th key={diff} className="py-2 px-1 sm:px-2 text-center whitespace-nowrap">{diff}</th>)}
+                      <th className="py-2 pr-2 sm:pr-4 text-center whitespace-nowrap">Avg Difficulty</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {breakdownRows.map(([key, counts]) => {
+                      const avgDiff = avgDifficultyFromCounts(counts);
+                      return (
+                        <tr key={key} className={`border-b ${t.tableBorder}`}>
+                          <td className={`py-2 pr-2 sm:pr-4 font-medium whitespace-nowrap ${t.textPrimary}`}>{monthlyStatsRaw[key]?.label || key}</td>
+                          {availableDifficulties.map(diff => (
+                            <td key={diff} className={`py-2 px-1 sm:px-2 text-center ${t.textPrimary}`}>
+                              <span className={counts[diff] && counts[diff] === diffColumnMax[diff] ? highlightClass : ''}>
+                                {counts[diff] || '-'}
+                              </span>
+                            </td>
+                          ))}
+                          <td className={`py-2 pr-2 sm:pr-4 text-center ${t.textPrimary}`}>
+                            <span className={avgDiff != null && (avgDiff === maxAvgDiff || avgDiff === minAvgDiff) ? highlightClass : 'font-semibold'}>
+                              {avgDiff != null ? avgDiff.toFixed(2) : '-'}
+                            </span>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          );
+        })()}
       </div>
     </div>
   );
