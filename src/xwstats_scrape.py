@@ -45,14 +45,30 @@ FIELDNAMES = [
 ParsedValue = str | int | None
 ParsedRow = dict[str, ParsedValue]
 
+GLOBAL_STAT_FIELDS = (
+    "median_solve_time",
+    "median_solver_comparison",
+    "pct_faster_than_own_avg",
+    "pct_much_faster_than_own_avg",
+    "pct_slower_than_own_avg",
+    "pct_much_slower_than_own_avg",
+)
+
 WEEKDAYS = {
-    "mo": "Monday", "mon": "Monday",
-    "tu": "Tuesday", "tue": "Tuesday",
-    "we": "Wednesday", "wed": "Wednesday",
-    "th": "Thursday", "thu": "Thursday",
-    "fr": "Friday", "fri": "Friday",
-    "sa": "Saturday", "sat": "Saturday",
-    "su": "Sunday", "sun": "Sunday",
+    "mo": "Monday",
+    "mon": "Monday",
+    "tu": "Tuesday",
+    "tue": "Tuesday",
+    "we": "Wednesday",
+    "wed": "Wednesday",
+    "th": "Thursday",
+    "thu": "Thursday",
+    "fr": "Friday",
+    "fri": "Friday",
+    "sa": "Saturday",
+    "sat": "Saturday",
+    "su": "Sunday",
+    "sun": "Sunday",
 }
 
 
@@ -75,20 +91,37 @@ def csv_date(value: date) -> str:
     return f"{value.month}/{value.day}/{value.year}"
 
 
+def has_complete_global_stats(row: Mapping[str, Any]) -> bool:
+    return all(row.get(field) not in (None, "") for field in GLOBAL_STAT_FIELDS)
+
+
 def load_existing_dates(out_path: str) -> set[str]:
-    done = set()
-    if os.path.exists(out_path):
-        with open(out_path, "r", newline="", encoding="utf-8") as f:
-            reader = csv.DictReader(f)
-            for row in reader:
-                raw_date = row.get("date")
-                # Incomplete API rows must be fetched again rather than skipped.
-                if raw_date and row.get("median_solve_time"):
-                    try:
-                        done.add(parse_date(raw_date).isoformat())
-                    except ValueError:
-                        pass
-    return done
+    if not os.path.exists(out_path) or os.path.getsize(out_path) == 0:
+        return set()
+
+    complete_rows: dict[str, dict[str, str]] = {}
+    with open(out_path, "r", newline="", encoding="utf-8") as f:
+        for row in csv.DictReader(f):
+            raw_date = row.get("date")
+            # Drop incomplete API rows so they can be fetched again. Keying by
+            # ISO date also removes duplicates left by mixed date formats.
+            if not raw_date or not has_complete_global_stats(row):
+                continue
+            try:
+                parsed_date = parse_date(raw_date)
+            except ValueError:
+                continue
+            row["date"] = csv_date(parsed_date)
+            weekday = row.get("weekday_puzzle_label", "")
+            row["weekday_puzzle_label"] = WEEKDAYS.get(weekday.strip().lower(), weekday)
+            complete_rows[parsed_date.isoformat()] = row
+
+    with open(out_path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=FIELDNAMES)
+        writer.writeheader()
+        writer.writerows(complete_rows.values())
+
+    return set(complete_rows)
 
 
 def _normalized_key(value: str) -> str:
@@ -115,32 +148,47 @@ def parse_api_response(payload: Mapping[str, Any]) -> ParsedRow:
     aliases = {
         "difficulty": ("difficulty",),
         "median_solve_time": (
-            "median_solve_time", "median_time", "median_solve", "median",
+            "median_solve_time",
+            "median_time",
+            "median_solve",
+            "median",
         ),
         "median_solver_comparison": (
-            "median_solver_comparison", "median_comparison",
-            "solver_comparison", "comparison_to_median", "median_solver",
+            "median_solver_comparison",
+            "median_comparison",
+            "solver_comparison",
+            "comparison_to_median",
+            "median_solver",
         ),
         "pct_faster_than_own_avg": (
-            "pct_faster_than_own_avg", "percent_faster_than_own_average",
-            "percent_faster", "pct_faster",
+            "pct_faster_than_own_avg",
+            "percent_faster_than_own_average",
+            "percent_faster",
+            "pct_faster",
         ),
         "pct_much_faster_than_own_avg": (
             "pct_much_faster_than_own_avg",
-            "percent_much_faster_than_own_average", "percent_much_faster",
+            "percent_much_faster_than_own_average",
+            "percent_much_faster",
             "pct_much_faster",
         ),
         "pct_slower_than_own_avg": (
-            "pct_slower_than_own_avg", "percent_slower_than_own_average",
-            "percent_slower", "pct_slower",
+            "pct_slower_than_own_avg",
+            "percent_slower_than_own_average",
+            "percent_slower",
+            "pct_slower",
         ),
         "pct_much_slower_than_own_avg": (
             "pct_much_slower_than_own_avg",
-            "percent_much_slower_than_own_average", "percent_much_slower",
+            "percent_much_slower_than_own_average",
+            "percent_much_slower",
             "pct_much_slower",
         ),
         "weekday_puzzle_label": (
-            "weekday_puzzle_label", "day_of_week", "weekday", "dow",
+            "weekday_puzzle_label",
+            "day_of_week",
+            "weekday",
+            "dow",
         ),
         "constructor": ("constructor", "constructors", "author"),
     }
@@ -211,7 +259,8 @@ def normalize_row(row: ParsedRow) -> ParsedRow:
         minutes, seconds = divmod(remainder, 60)
         row["median_solve_time"] = (
             f"{hours}:{minutes:02d}:{seconds:02d}"
-            if hours else f"{minutes}:{seconds:02d}"
+            if hours
+            else f"{minutes}:{seconds:02d}"
         )
     weekday = row.get("weekday_puzzle_label")
     if isinstance(weekday, str):
@@ -235,10 +284,10 @@ def fetch_one(session: requests.Session, d: date, timeout: float = 15.0) -> Pars
                     raise ValueError("expected a JSON object")
                 row.update(normalize_row(parse_api_response(payload)))
 
-                # The API returns metadata but no global numeric statistics for
-                # some older dates. Fill only those missing fields from the
-                # public page so historical output remains complete.
-                if row.get("median_solve_time") is None:
+                # Some API responses include median time but omit comparison
+                # percentages. Fill every missing global field from the public
+                # page, not just responses where median time is absent.
+                if not has_complete_global_stats(row):
                     page_resp = session.get(
                         PUZZLE_PAGE_URL.format(date=date_str), timeout=timeout
                     )
